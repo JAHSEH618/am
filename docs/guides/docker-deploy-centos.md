@@ -43,7 +43,7 @@
 | 3 | MySQL | 库 `am`、`utf8mb4`、应用账号密码、首次启动导入 `schema.sql`、`max_connections` ≥ 连接池 |
 | 4 | server 环境变量 | `SPRING_PROFILES_ACTIVE=prod`、`DB_URL`、`DB_USERNAME`、`DB_PASSWORD`、`AIWATCH_INSTALL_DIR`、`TZ` |
 | 5 | 客户端分发目录 | agent 四平台二进制 + 安装脚本 + `manifest.json`（决定后台"安装客户端"功能是否可用） |
-| 6 | 安全收尾 | 首次登录后改默认 `admin/admin` 与 `X-Admin-Token` |
+| 6 | 安全收尾 | 首次启动前设置非默认管理员密码（`AIWATCH_AUTH_PASSWORD`）；首次登录后轮换 `X-Admin-Token` |
 | 7 | 磁盘 | 日常用 `./scripts/deploy.sh`（内置预检/清理）；手工回收用 `bash scripts/docker-prune-safe.sh`；勿 `prune --volumes` |
 | 8 | 可选 | Nginx 反代 + HTTPS（注意 agent 记的是完整 URL+端口） |
 
@@ -177,15 +177,15 @@ sudo firewall-cmd --add-port=9527/tcp --permanent && sudo firewall-cmd --reload
 curl http://localhost:9527/actuator/health      # 期望 {"status":"UP"}
 ```
 
-浏览器访问 `http://<服务器IP>:9527/`，用默认账号登录后**立即改密码与 Token**：
+浏览器访问 `http://<服务器IP>:9527/`。首次启动由 `AuthConfigSyncer` 初始化鉴权配置：
 
-| 项 | 默认值（务必改） |
-| -- | ---------------- |
-| 用户名 | `admin` |
-| 密码 | `admin` |
-| X-Admin-Token | `aiwatch-default-admin-token-0000` |
+| 项 | 首次启动行为 |
+| -- | ------------ |
+| 用户名 | 默认 `admin` |
+| 密码 | 生产必须通过 `AIWATCH_AUTH_PASSWORD` 设为非默认强密码；若仍是默认 `admin`，prod 启动守卫会拒绝启动 |
+| X-Admin-Token | 首次启动自动生成 32 位随机串并写入 `sys_config` 的 `auth.admin_token`（不再使用固定默认值） |
 
-登录后到 **系统设置 → 鉴权与安全** 修改。
+登录后到 **系统设置 → 鉴权与安全** 查看/修改密码与 Admin Token。
 
 ---
 

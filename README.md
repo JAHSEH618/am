@@ -177,7 +177,7 @@ docker compose up -d
 curl http://localhost:9527/actuator/health     # 期望 {"status":"UP"}
 ```
 
-浏览器访问 `http://<服务器IP>:9527/console`，用默认 `admin / admin` 登录后**立即改密码与 Token**。
+浏览器访问 `http://<服务器IP>:9527/console`。管理员用户名默认 `admin`；密码须在首次启动前通过 `AIWATCH_AUTH_PASSWORD` 设为非默认值（prod 启动守卫会拒绝默认 `admin`）。`X-Admin-Token` 首次启动自动生成 32 位随机串，登录后可在 **系统设置 → 鉴权与安全** 查看/修改。
 完整 CentOS 部署、镜像加速、离线方案见 [`docs/guides/docker-deploy-centos.md`](docs/guides/docker-deploy-centos.md)。
 
 ### 方式二：本地开发

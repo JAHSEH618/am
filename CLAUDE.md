@@ -94,6 +94,13 @@ local AI tools ──read──> aiwatchd monitors ──HMAC report──> /api
 - **HMAC 决定了请求体必须全量进内存**（`CachedBodyHttpServletRequest`，gzip 请求还要再持一份解压副本），
   所以"并发数 × 单请求体积"直接吃堆。容器 `-Xmx2g`，Tomcat 因此限到 50 线程、Hikari 池 40——
   调大任一项前先算这道乘法。
+- **MySQL 容器的缓冲池必须显式给**。compose 不写 `--innodb-buffer-pool-size` 就是 MySQL 自带的 128M，
+  而 am 库 12.8G——池子占 1%，`git_commit_file`（9.1G）ingest 写 patch 时反复把
+  `ai_session_message` / `ai_session_event` 的页挤出去（2026-08 实测 43% 的预读页没被用就被驱逐、
+  累计 7.15 亿次物理读），员工数据近 30 天稳定打穿 15s 超时，SQL 侧削完重复扫描也没用。现走 `.env`
+  的 `MYSQL_BUFFER_POOL_SIZE` / `MYSQL_MEM_LIMIT`（现网 3G/4g）。它是**动态参数**，排查时
+  `SET GLOBAL innodb_buffer_pool_size=…` 可在线增减验证，确认后再落 compose；只填 1G 的整数倍，
+  否则被静默向上取整。和上一条合起来算：单机内存 = server 堆 + 缓冲池 + 系统，别只盯一头。
 - **Admin console lives at `/console`, not `/`** (Vite `base:/console/` + Router `basename`). Root `/`
   serves a standalone public install landing (`resources/landing/install.html` via `LandingController`) that
   exposes no admin SPA/routes — so employees fetching the installer can't browse the backend. `WebConfig`
