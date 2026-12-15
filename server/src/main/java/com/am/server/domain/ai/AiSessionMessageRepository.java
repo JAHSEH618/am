@@ -105,6 +105,21 @@ public interface AiSessionMessageRepository extends JpaRepository<AiSessionMessa
         """)
     List<MessageOrderRow> findMessageOrderByAiSessionId(@Param("aiSessionId") Long aiSessionId);
 
+    /**
+     * 同 {@link #findMessageOrderByAiSessionId}，只取本次上报里出现的 external_id（uk_session_extmsg 逐个定位）：
+     * ingest 去重 / 补序号只会查这些 id，不必把整段会话的已存消息都读回来。
+     */
+    @Query("""
+        SELECT m.externalMessageId AS externalMessageId,
+               m.conversationOrder AS conversationOrder,
+               m.messageTime AS messageTime
+        FROM AiSessionMessage m
+        WHERE m.aiSessionId = :aiSessionId AND m.externalMessageId IN :externalMessageIds
+        """)
+    List<MessageOrderRow> findMessageOrderByAiSessionIdAndExternalMessageIdIn(
+            @Param("aiSessionId") Long aiSessionId,
+            @Param("externalMessageIds") Collection<String> externalMessageIds);
+
     /** 聚合查询：把多个 session 的消息按 (sessionId, sequenceNo) 升序一次性拉出，
      *  供 DailySummaryAggregator 按日计算"首次响应时长 / 重试次数"。 */
     List<AiSessionMessage> findByAiSessionIdInOrderByAiSessionIdAscSequenceNoAsc(
@@ -112,6 +127,130 @@ public interface AiSessionMessageRepository extends JpaRepository<AiSessionMessa
 
     /** 单个 session 的全部消息，按 sequence 升序 —— 当日切片由调用方按 messageTime 过滤 */
     List<AiSessionMessage> findByAiSessionIdOrderBySequenceNoAsc(Long aiSessionId);
+
+    /**
+     * NL skill 增量归因：从给定序号（含）起的<b>整行实体</b>，按 sequence 升序（idx_session_seq 区间扫描）。
+     * ingest 热路径已改用 {@link #findNlSkillReconcileRowsFrom} 的投影版（不读 MEDIUMTEXT / JSON 整行）；
+     * 本方法留给需要完整实体的调用方与测试。
+     */
+    List<AiSessionMessage> findByAiSessionIdAndSequenceNoGreaterThanEqualOrderBySequenceNoAsc(
+            Long aiSessionId, Integer sequenceNo);
+
+    /**
+     * NL skill 归因只需要的列（见 {@code NlSkillExecutionSupport} / {@code NlSkillInvocationDetector} /
+     * {@code SlashHitsJsonSupport#replaceNlSkills}）：
+     * <ul>
+     *   <li>agent 侧消息（role 为 tool / assistant，判据与 Java 侧 {@code trim + equalsIgnoreCase} 对齐）才带
+     *       {@code contentPartsJson}；{@code contentText} 只在没有 parts 时才被检测器读（回退路径）；</li>
+     *   <li>user 消息的正文（常有粘贴的长日志）从不参与判定，这里直接不取；只需 {@code slashHitsJson} 与两个计数，
+     *       用来判断是否要改写、以及改写时的回写值。</li>
+     * </ul>
+     * 每拍有新消息的会话都会跑一次（见 {@code NlSkillAttributionSupport#reconcileSessionFrom}）。
+     */
+    interface NlSkillReconcileRow {
+        Long getId();
+
+        String getRole();
+
+        Integer getSequenceNo();
+
+        String getToolName();
+
+        String getSlashHitsJson();
+
+        Integer getSlashCommandCount();
+
+        Integer getSlashSkillCount();
+
+        String getContentPartsJson();
+
+        String getContentText();
+    }
+
+    @Query("""
+        SELECT m.id AS id,
+               m.role AS role,
+               m.sequenceNo AS sequenceNo,
+               m.toolName AS toolName,
+               m.slashHitsJson AS slashHitsJson,
+               m.slashCommandCount AS slashCommandCount,
+               m.slashSkillCount AS slashSkillCount,
+               CASE WHEN LOWER(TRIM(m.role)) IN ('tool', 'assistant') THEN m.contentPartsJson ELSE NULL END
+                   AS contentPartsJson,
+               CASE WHEN LOWER(TRIM(m.role)) IN ('tool', 'assistant') AND m.contentPartsJson IS NULL
+                    THEN m.contentText ELSE NULL END AS contentText
+        FROM AiSessionMessage m
+        WHERE m.aiSessionId = :sessionId AND m.sequenceNo >= :fromSeq
+        ORDER BY m.sequenceNo ASC
+        """)
+    List<NlSkillReconcileRow> findNlSkillReconcileRowsFrom(@Param("sessionId") Long sessionId,
+                                                           @Param("fromSeq") Integer fromSeq);
+
+    /**
+     * 内容保留期清理沿主键推进用的最小列（见 {@code AiSessionContentRetentionCleaner}）：
+     * 只取 id / created_time / has_binary，不碰 MEDIUMTEXT / JSON。
+     */
+    interface MessageAgeRow {
+        Long getId();
+
+        LocalDateTime getCreatedTime();
+
+        Integer getHasBinary();
+    }
+
+    @Query("""
+        SELECT m.id AS id, m.createdTime AS createdTime, m.hasBinary AS hasBinary
+        FROM AiSessionMessage m
+        WHERE m.id > :afterId
+        ORDER BY m.id ASC
+        """)
+    List<MessageAgeRow> findAgeRowsAfterId(@Param("afterId") long afterId, Pageable pageable);
+
+    /**
+     * 内容保留期清理：只把 content_text / content_parts_json 置 NULL，行、role、序号、时间、token、slash 命中、
+     * content_kind / parts_count / has_binary 全部保留（daily_summary / 归因 / 报告口径只读这些）。
+     * WHERE 里的非空判断让已清理过的行不产生写入（也就没有 binlog）。
+     */
+    @Modifying
+    @Query(value = "UPDATE ai_session_message SET content_text = NULL, content_parts_json = NULL "
+            + "WHERE id IN (:ids) AND (content_text IS NOT NULL OR content_parts_json IS NOT NULL)",
+            nativeQuery = true)
+    int clearContentByIdIn(@Param("ids") Collection<Long> ids);
+
+    /**
+     * NL skill 归因回写：只改 slash 三列，不碰 content_text / content_parts_json（对整行实体 save 会连 MEDIUMTEXT
+     * 一起重写）。刻意不开 clearAutomatically：ingest 事务里还有同拍新建的 AiSession / message 托管实体，
+     * 清掉持久化上下文会让随后的 {@code sessionRepository.save} 退化成 merge；同拍新消息的托管副本因此保留旧的
+     * slash 值，但它们没有被改动过，flush 时不会再发 UPDATE，不会覆盖这里的结果。
+     */
+    @Modifying
+    @Query("""
+        UPDATE AiSessionMessage m
+        SET m.slashHitsJson = :hitsJson,
+            m.slashCommandCount = :commandCount,
+            m.slashSkillCount = :skillCount
+        WHERE m.id = :id
+        """)
+    int updateSlashHits(@Param("id") Long id,
+                        @Param("hitsJson") String hitsJson,
+                        @Param("commandCount") int commandCount,
+                        @Param("skillCount") int skillCount);
+
+    /**
+     * NL skill 增量归因：序号严格小于 {@code beforeSeq} 的最近一条 user 消息的序号（只取列，调用方传 limit 1）。
+     * 在 idx_session_seq 上倒序扫描、命中第一条 user 即停；role 判据与
+     * {@code NlSkillExecutionSupport} 的 {@code equalsIgnoreCase(trim)} 对齐。
+     */
+    @Query("""
+        SELECT m.sequenceNo FROM AiSessionMessage m
+        WHERE m.aiSessionId = :sessionId
+          AND m.sequenceNo < :beforeSeq
+          AND LOWER(TRIM(m.role)) = 'user'
+        ORDER BY m.sequenceNo DESC
+        """)
+    List<Integer> findUserSequenceNosBefore(@Param("sessionId") Long sessionId,
+                                            @Param("beforeSeq") int beforeSeq,
+                                            Pageable pageable);
 
     /** 单个 session + 时间窗口的消息分页（详情页"按筛选区间看对话"用） */
     Page<AiSessionMessage> findByAiSessionIdAndMessageTimeGreaterThanEqualAndMessageTimeLessThanOrderBySequenceNoAsc(
@@ -326,12 +465,40 @@ public interface AiSessionMessageRepository extends JpaRepository<AiSessionMessa
             @Param("activeTypes") Collection<String> activeTypes);
 
     /**
+     * Slash Commands 排行专用：同 {@link #loadSlashHitsJsonOnlyInWindowGlobal}，另加
+     * {@code slash_command_count + slash_skill_count > 0}。返回 [userCode, sessionId, slashHitsJson, targetType]。
+     * <p>两个计数列在 {@code idx_window_cover} 里，这个条件由索引下推在回表前就把无命中的提问丢掉；
+     * 原查询要为窗内<b>每一条</b> user 消息回表读 slash_hits_json 才能判空。
+     * <p>等价性：排行只数 kind ≠ noise 的命中，而所有写入方都按同一份 JSON 重记两列
+     * （command → command_count，skill / nl_skill → skill_count，noise 不计，见
+     * {@code UserSlashInvocationExtractor} / {@code SlashHitsJsonSupport#countKinds}），
+     * 故"JSON 里有可计命中"⇒"计数和 > 0"。只含 noise 的行本来就不进排行。
+     * 新增会被排行计数的 kind 时，必须同步计入这两列，否则会被这里静默滤掉。
+     */
+    @Query("""
+        SELECT m.userCode, m.aiSessionId, m.slashHitsJson, m.targetType
+        FROM AiSessionMessage m JOIN AiSession s ON s.id = m.aiSessionId
+        WHERE s.invalidReason IS NULL
+          AND m.messageTime >= :from AND m.messageTime < :to
+          AND m.targetType IN :activeTypes
+          AND LOWER(m.role) = 'user'
+          AND (m.slashCommandCount + m.slashSkillCount) > 0
+          AND m.slashHitsJson IS NOT NULL AND TRIM(m.slashHitsJson) <> '' AND TRIM(m.slashHitsJson) <> '[]'
+        """)
+    List<Object[]> loadCountedSlashHitsJsonInWindowGlobal(
+            LocalDateTime from, LocalDateTime to,
+            @Param("activeTypes") Collection<String> activeTypes);
+
+    /**
      * capability 日聚合（MCP 兜底路径）：窗内疑似含 MCP tool_call part 的消息。
      * 返回 [userCode, aiSessionId, contentPartsJson]。
      * <p>{@code LIKE '%mcp__%'} 宽松预滤（通配/大小写同 event 侧说明），part 级严格解析由
      * {@code com.am.server.aggregator.CapabilityDailyAggregator} 完成；调用方仅对
      * 「当日无 MCP TOOL_CALL 事件」的会话启用本路径，覆盖 hermes 这类基本不写 event、
      * message 密集的 provider，且不与 event 路径重复计数。
+     * <p>{@code contentKind = 'multipart'} 先挡掉纯文本行：含 tool_call part 的消息必为 multipart
+     * （{@code ContentPartFlattener#resolveContentKind}），而 content_kind 在行内、content_parts_json 是
+     * 行外大字段——不先过滤就要把当日每条消息的 JSON 都从溢出页读出来做前导通配 LIKE。
      */
     @Query("""
         SELECT m.userCode, m.aiSessionId, m.contentPartsJson
@@ -339,6 +506,7 @@ public interface AiSessionMessageRepository extends JpaRepository<AiSessionMessa
         WHERE s.invalidReason IS NULL
           AND m.messageTime >= :from AND m.messageTime < :to
           AND m.targetType IN :activeTypes
+          AND m.contentKind = 'multipart'
           AND m.contentPartsJson LIKE '%mcp__%'
         """)
     List<Object[]> loadMcpContentPartsInWindowGlobal(
@@ -567,6 +735,28 @@ public interface AiSessionMessageRepository extends JpaRepository<AiSessionMessa
             @Param("activeTypes") Collection<String> activeTypes);
 
     /**
+     * 单项目窗内斜杠 Top —— 只拉已有 {@code slash_hits_json} 的行，不碰 {@code content_text}。
+     * 历史行全量标注完成（{@code SlashAnnotationFullBackfillPatch}）后取代下面带正文回算的版本。
+     */
+    @Query(nativeQuery = true, value = """
+        SELECT m.slash_hits_json
+        FROM ai_session_message m
+        INNER JOIN ai_session s ON s.id = m.ai_session_id
+        WHERE s.invalid_reason IS NULL
+          AND s.project_name = :projectName
+          AND LOWER(m.role) = 'user'
+          AND m.message_time >= :from AND m.message_time < :to
+          AND m.target_type IN (:activeTypes)
+          AND m.slash_hits_json IS NOT NULL
+          AND m.slash_hits_json != 'null' AND m.slash_hits_json != '[]'
+        """)
+    List<String> loadSlashHitsJsonOnlyForProjectInWindow(
+            @Param("projectName") String projectName,
+            @Param("from") LocalDateTime from,
+            @Param("to") LocalDateTime to,
+            @Param("activeTypes") Collection<String> activeTypes);
+
+    /**
      * 单项目窗内 user 消息，供斜杠 Top 聚合。返回 [content_text, target_type, slash_hits_json]。
      */
     @Query(nativeQuery = true, value = """
@@ -599,4 +789,17 @@ public interface AiSessionMessageRepository extends JpaRepository<AiSessionMessa
           )
         """)
     List<Long> findSessionIdsWithSkillMdToolReads();
+
+    /** 同 {@link #findSessionIdsWithSkillMdToolReads}，限消息主键区间 {@code [fromId, toId)}——一次性回填分批扫表用。 */
+    @Query("""
+        SELECT DISTINCT m.aiSessionId FROM AiSessionMessage m
+        WHERE m.id >= :fromId AND m.id < :toId
+          AND LOWER(m.role) IN ('tool', 'assistant')
+          AND (
+            (m.contentPartsJson IS NOT NULL AND LOWER(m.contentPartsJson) LIKE '%skill.md%')
+            OR (m.contentText IS NOT NULL AND LOWER(m.contentText) LIKE '%skill.md%')
+          )
+        """)
+    List<Long> findSessionIdsWithSkillMdToolReadsInIdRange(@Param("fromId") long fromId,
+                                                           @Param("toId") long toId);
 }

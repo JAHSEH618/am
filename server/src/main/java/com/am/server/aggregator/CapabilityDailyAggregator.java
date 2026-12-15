@@ -11,6 +11,7 @@ import com.am.server.system.scheduling.ScheduledTaskDefinition;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import jakarta.annotation.PostConstruct;
+import jakarta.annotation.PreDestroy;
 import lombok.RequiredArgsConstructor;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -30,6 +31,10 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.locks.ReentrantLock;
 
 /**
  * 能力使用日聚合任务（《管理后台-产出归因与能力使用分析 v1.0》§3.3）：把
@@ -48,7 +53,8 @@ import java.util.concurrent.ConcurrentHashMap;
  *
  * <p>调度：每日 00:15 (Asia/Shanghai) 跑昨日 + 每小时 :10 滚动跑 today + yesterday（错开
  * daily_summary 的 00:05 / 整点，避免同刻抢 DB）；查询侧可调 {@link #ensureFresh} view-time 收口。
- * 历史回溯由 {@code CapabilityDailyBackfillPatch} 启动期一次性补齐。
+ * 历史回溯由 {@code CapabilityDailyBackfillPatch} 启动期一次性补齐（经 {@link #aggregateUnderDateLock}，
+ * 与上述任务共用 per-date 锁）。
  * gz
  */
 @Component
@@ -80,7 +86,19 @@ public class CapabilityDailyAggregator {
 
     /** {@link #ensureFresh} 的 TTL 快速路径 + per-date 互斥，语义与 DailySummaryAggregator 一致。 */
     private final ConcurrentHashMap<LocalDate, LocalDateTime> lastAggregatedAt = new ConcurrentHashMap<>();
-    private final ConcurrentHashMap<LocalDate, Object> ensureFreshLocks = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<LocalDate, ReentrantLock> ensureFreshLocks = new ConcurrentHashMap<>();
+    /** {@link #ensureFreshAsync} 的 per-date single-flight。 */
+    private final Set<LocalDate> asyncFreshInFlight = ConcurrentHashMap.newKeySet();
+    private final ExecutorService refreshExecutor = Executors.newSingleThreadExecutor(r -> {
+        Thread t = new Thread(r, "capability-daily-refresh");
+        t.setDaemon(true);
+        return t;
+    });
+
+    @PreDestroy
+    public void shutdown() {
+        refreshExecutor.shutdownNow();
+    }
 
     @PostConstruct
     public void registerDynamicTasks() {
@@ -113,7 +131,7 @@ public class CapabilityDailyAggregator {
     public void dailyJob() {
         LocalDate yesterday = LocalDate.now().minusDays(1);
         try {
-            int rows = aggregate(yesterday);
+            int rows = withDateLock(yesterday, () -> aggregate(yesterday));
             lastAggregatedAt.put(yesterday, LocalDateTime.now());
             log.info("capability daily aggregated: date={} rows={}", yesterday, rows);
         } catch (Exception e) {
@@ -125,9 +143,10 @@ public class CapabilityDailyAggregator {
         LocalDate today = LocalDate.now();
         LocalDate yesterday = today.minusDays(1);
         try {
-            int t = aggregate(today);
-            int y = aggregate(yesterday);
+            // 与 ensureFresh 共用 per-date 锁：同一天不并发 delete + insert。
+            int t = withDateLock(today, () -> aggregate(today));
             lastAggregatedAt.put(today, LocalDateTime.now());
+            int y = withDateLock(yesterday, () -> aggregate(yesterday));
             lastAggregatedAt.put(yesterday, LocalDateTime.now());
             log.info("hourly capability daily aggregated: today={} rows={} yesterday={} rows={}",
                     today, t, yesterday, y);
@@ -137,18 +156,15 @@ public class CapabilityDailyAggregator {
     }
 
     /**
-     * 节流的按需聚合：/capability 查询前调用，确保窗口尾日接近实时。
-     * per-date 锁 + 双检 TTL，不同日期可并发。
+     * 节流的按需聚合（同步）。per-date 锁（与 hourly / daily 共用）+ 双检 TTL，不同日期可并发。
+     * 页面请求走 {@link #ensureFreshAsync}。
      */
     public boolean ensureFresh(LocalDate date, Duration ttl) {
-        LocalDateTime last = lastAggregatedAt.get(date);
-        if (last != null && Duration.between(last, LocalDateTime.now()).compareTo(ttl) < 0) {
+        if (isFresh(date, ttl)) {
             return false;
         }
-        Object lock = ensureFreshLocks.computeIfAbsent(date, d -> new Object());
-        synchronized (lock) {
-            last = lastAggregatedAt.get(date);
-            if (last != null && Duration.between(last, LocalDateTime.now()).compareTo(ttl) < 0) {
+        return withDateLock(date, () -> {
+            if (isFresh(date, ttl)) {
                 return false;
             }
             try {
@@ -159,6 +175,75 @@ public class CapabilityDailyAggregator {
                 log.warn("capability ensureFresh failed: date={} reason={}", date, e.toString());
                 return false;
             }
+        });
+    }
+
+    /**
+     * /capability 页面用：过期就把整日重算丢到后台（per-date single-flight），立即返回读现有快照。
+     *
+     * <p>此前在请求线程里同步重算：一次切换窗口并发 3–8 个请求，一个在算（含全日消息扫描），
+     * 其余堵在 per-date 锁上占着 Tomcat 线程，前端 15s 超时后仍然算完。
+     *
+     * @return 是否新提交了一次后台重算
+     */
+    public boolean ensureFreshAsync(LocalDate date, Duration ttl) {
+        if (isFresh(date, ttl) || !asyncFreshInFlight.add(date)) {
+            return false;
+        }
+        try {
+            refreshExecutor.execute(() -> {
+                try {
+                    ensureFresh(date, ttl);
+                } finally {
+                    asyncFreshInFlight.remove(date);
+                }
+            });
+            return true;
+        } catch (RuntimeException e) {
+            asyncFreshInFlight.remove(date);
+            log.warn("capability ensureFreshAsync submit failed: date={} reason={}", date, e.toString());
+            return false;
+        }
+    }
+
+    private boolean isFresh(LocalDate date, Duration ttl) {
+        LocalDateTime last = lastAggregatedAt.get(date);
+        return last != null && Duration.between(last, LocalDateTime.now()).compareTo(ttl) < 0;
+    }
+
+    private <T> T withDateLock(LocalDate date, java.util.function.Supplier<T> body) {
+        ReentrantLock lock = ensureFreshLocks.computeIfAbsent(date, d -> new ReentrantLock());
+        lock.lock();
+        try {
+            return body.get();
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    /** {@link #aggregateUnderDateLock} 在 {@code maxWait} 内没拿到该日期的锁。 */
+    public static final int LOCK_NOT_ACQUIRED = -1;
+
+    /**
+     * 历史回溯专用：与整点任务 / 每日任务 / {@link #ensureFresh} <b>共用同一把 per-date 锁</b>重算一天。
+     *
+     * <p>回溯此前直接调 {@link #aggregate}，不拿这把锁：回溯到 today / yesterday 时会与整点任务、view-time
+     * 刷新对同一天并发 delete + insert，撞 {@code uk_day_user_kind_item}（或死锁），该日失败、回溯标记永远写不上。
+     * 等锁有上限——整点任务重算一天只要秒级；拿不到返回 {@link #LOCK_NOT_ACQUIRED}，由回溯方记录并稍后重试，
+     * 不无限阻塞回溯线程。不改 {@code lastAggregatedAt}：回溯的是历史日，不该顶掉 view-time 的 TTL 判断。
+     *
+     * @return 写入行数；{@link #LOCK_NOT_ACQUIRED} 表示没拿到锁（该日未处理）
+     * @throws InterruptedException 等锁期间线程被中断
+     */
+    public int aggregateUnderDateLock(LocalDate date, Duration maxWait) throws InterruptedException {
+        ReentrantLock lock = ensureFreshLocks.computeIfAbsent(date, d -> new ReentrantLock());
+        if (!lock.tryLock(maxWait.toMillis(), TimeUnit.MILLISECONDS)) {
+            return LOCK_NOT_ACQUIRED;
+        }
+        try {
+            return aggregate(date);
+        } finally {
+            lock.unlock();
         }
     }
 

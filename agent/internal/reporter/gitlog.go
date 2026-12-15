@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math/rand/v2"
 	"time"
 
 	"github.com/am/aiwatch-agent/internal/apiclient"
@@ -71,7 +72,8 @@ func (g *GitLogReporter) Run(ctx context.Context) error {
 			if err := g.scanAndReport(ctx); err != nil {
 				logger.Warnf("gitlog report failed: %v", err)
 			}
-			timer.Reset(interval)
+			// ±20% 抖动：全员 5 分钟扫描的相位不该对齐（服务端重启 / 批量升级后尤其如此）。
+			timer.Reset(jitterDuration(interval, tickJitterFrac, rand.Float64()))
 		}
 	}
 }
@@ -91,7 +93,7 @@ func (g *GitLogReporter) scanAndReport(ctx context.Context) error {
 		return nil
 	}
 
-	body, err := json.Marshal(commitReportRequest{
+	rawBody, err := json.Marshal(commitReportRequest{
 		AgentID:                g.cfg.AgentID,
 		AgentVersion:           g.agentVersion,
 		CapturedAt:             monitor.Now(),
@@ -101,8 +103,13 @@ func (g *GitLogReporter) scanAndReport(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("marshal commits: %w", err)
 	}
+	// 与 /report 同一压缩路径：≥1KB gzip，HMAC 对压缩后的线上字节计算。
+	body, enc, cerr := maybeCompress(rawBody)
+	if cerr != nil {
+		body, enc = rawBody, ""
+	}
 
-	summary, err := g.client.ReportCommits(ctx, g.cfg.AgentID, g.cfg.AgentSecret, body)
+	summary, err := g.client.ReportCommits(ctx, g.cfg.AgentID, g.cfg.AgentSecret, body, enc)
 	if err != nil {
 		return err
 	}

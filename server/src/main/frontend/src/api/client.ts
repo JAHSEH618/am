@@ -54,14 +54,83 @@ const http = axios.create({
   withCredentials: true,
 });
 
+// ---- 切时间窗时取消上一窗口仍在途的同类请求 ----
+// 浏览器对同源 HTTP/1.1 最多 6 条并发连接：连续切几次时间窗，旧窗口的整窗查询占着连接，
+// 新窗口的请求只能在浏览器里排队，表现为"切换后加载特别慢"（服务端另有 20s SELECT 上限兜底）。
+// 规则：带时间窗参数的 GET 按「路径 + 时间窗以外的参数」分组；同组新请求的时间窗与在途请求不同 → 取消旧的。
+// 时间窗相同的并发请求（多个组件同时拉同一份数据）互不影响；不带时间窗的请求（轮询等）不参与。
+const WINDOW_PARAM_KEYS = new Set(['from', 'to', 'window', 'days']);
+
+interface InflightEntry {
+  controller: AbortController;
+  windowSig: string;
+}
+
+const inflightByGroup = new Map<string, InflightEntry>();
+const groupBySignal = new WeakMap<AbortSignal, string>();
+
+function stableEntries(params: unknown): [string, unknown][] {
+  if (!params || typeof params !== 'object') return [];
+  return Object.entries(params as Record<string, unknown>)
+    .filter(([, v]) => v !== undefined && v !== null)
+    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+}
+
+export function windowGroupOf(url: string, params: unknown): { group: string; windowSig: string } {
+  const entries = stableEntries(params);
+  const rest = entries.filter(([k]) => !WINDOW_PARAM_KEYS.has(k));
+  const win = entries.filter(([k]) => WINDOW_PARAM_KEYS.has(k));
+  return {
+    group: `${url}?${JSON.stringify(rest)}`,
+    windowSig: win.length ? JSON.stringify(win) : '',
+  };
+}
+
+http.interceptors.request.use((config) => {
+  if ((config.method ?? 'get').toLowerCase() !== 'get' || config.signal) return config;
+  const { group, windowSig } = windowGroupOf(config.url ?? '', config.params);
+  if (!windowSig) return config;
+  const prev = inflightByGroup.get(group);
+  if (prev && prev.windowSig !== windowSig) prev.controller.abort();
+  const controller = new AbortController();
+  config.signal = controller.signal;
+  inflightByGroup.set(group, { controller, windowSig });
+  groupBySignal.set(controller.signal, group);
+  return config;
+});
+
+function releaseInflight(signal: unknown) {
+  if (!(signal instanceof AbortSignal)) return;
+  const group = groupBySignal.get(signal);
+  if (group && inflightByGroup.get(group)?.controller.signal === signal) {
+    inflightByGroup.delete(group);
+  }
+}
+
 let messageHandle: ReturnType<typeof AntdApp.useApp>['message'] | null = null;
 export function bindMessageHandle(handle: ReturnType<typeof AntdApp.useApp>['message']) {
   messageHandle = handle;
 }
 
+/**
+ * 同文案的错误 toast 共用一个 key：后端挂掉时，Dashboard 一轮轮询就是 4～5 个并发请求、
+ * 每 10s 一轮，不去重会叠出一整列相同的「请求失败」。同 key 只刷新已有那条的计时。
+ */
+function toastError(msg: string) {
+  messageHandle?.error({ content: msg, key: `api-error:${msg}` });
+}
+
 http.interceptors.response.use(
-  (resp: AxiosResponse<R<unknown>>) => resp,
+  (resp: AxiosResponse<R<unknown>>) => {
+    releaseInflight(resp.config?.signal);
+    return resp;
+  },
   (err: AxiosError<R<unknown>>) => {
+    releaseInflight(err.config?.signal);
+    // 被更新的时间窗请求取代而主动取消：不是错误，不弹 toast
+    if (err.code === AxiosError.ERR_CANCELED) {
+      return Promise.reject(err);
+    }
     // 401 → 跳登录页（保留 from，登录后跳回原页）
     // 由全局守卫消费：抛 'AUTH_REQUIRED' 让 RequireAuth 捕获后跳转，
     // 避免每个调用方都自己处理 401
@@ -80,17 +149,36 @@ http.interceptors.response.use(
     }
     const fallback = '请求失败';
     const apiMsg = err.response?.data?.message || err.message || fallback;
-    messageHandle?.error(apiMsg);
+    toastError(apiMsg);
     return Promise.reject(err);
   },
 );
 
-async function unwrap<T>(p: Promise<AxiosResponse<R<T>>>): Promise<T> {
+/** 后端 ErrorCode.RESOURCE_NOT_FOUND：资源不存在走的是 HTTP 200 + 业务码，不是 HTTP 404。 */
+export const RESOURCE_NOT_FOUND = 20002;
+
+/** unwrap 抛出的业务错误：保留后端业务码，调用方才能区分「不存在」和其它失败。 */
+export class ApiError extends Error {
+  readonly code: number | undefined;
+  constructor(message: string, code: number | undefined) {
+    super(message);
+    this.name = 'ApiError';
+    this.code = code;
+  }
+}
+
+interface UnwrapOptions {
+  /** 返回 true 的业务错误不弹全局 toast——调用方会就地展示（如登录页的凭据错误）。 */
+  quiet?: (code: number | undefined, message: string) => boolean;
+}
+
+async function unwrap<T>(p: Promise<AxiosResponse<R<T>>>, opts?: UnwrapOptions): Promise<T> {
   const resp = await p;
   if (resp.data?.code !== 0) {
-    const msg = resp.data?.message || `服务端业务错误 code=${resp.data?.code}`;
-    messageHandle?.error(msg);
-    throw new Error(msg);
+    const code = resp.data?.code;
+    const msg = resp.data?.message || `服务端业务错误 code=${code}`;
+    if (!opts?.quiet?.(code, msg)) toastError(msg);
+    throw new ApiError(msg, code);
   }
   return resp.data.data;
 }
@@ -369,7 +457,10 @@ export const fetchAttributionPenetrationCheck = (params?: { window?: 'today' | '
 // ========== auth ==========
 export interface AuthMe { username: string }
 export const login = (username: string, password: string) =>
-  unwrap<AuthMe>(http.post('/auth/login', { username, password }));
+  unwrap<AuthMe>(http.post('/auth/login', { username, password }), {
+    // 凭据错误由登录页就地给中文提示，不再额外弹一条看不懂的 "BAD_CREDENTIALS"
+    quiet: (_code, msg) => msg === 'BAD_CREDENTIALS',
+  });
 export const logout = () => unwrap<void>(http.post('/auth/logout'));
 export const fetchMe = () => unwrap<AuthMe>(http.get('/auth/me'));
 

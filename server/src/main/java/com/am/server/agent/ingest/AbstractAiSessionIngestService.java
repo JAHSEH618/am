@@ -8,6 +8,7 @@ import com.am.server.agent.service.MessageContentIngestService;
 import com.am.server.agent.api.dto.MonitorSnapshotDto;
 import com.am.server.agent.api.dto.ToolCallDto;
 import com.am.server.agent.security.SignatureContext;
+import com.am.server.common.OverloadFailures;
 import com.am.server.config.AgentProperties;
 import com.am.server.aggregator.DailySummaryAggregator;
 import com.am.server.insight.aggregate.BackfillSnapshotSupport;
@@ -24,6 +25,8 @@ import com.am.server.insight.aggregate.UserSlashInvocationExtractor;
 import com.am.server.insight.domain.AiSessionAudit;
 import com.am.server.insight.domain.AiSessionAuditRepository;
 import com.am.server.service.EmployeeDisplayService;
+import com.am.server.system.AiSessionEventSourceRefSchemaPatches;
+import com.am.server.system.SystemConfigService;
 import com.am.server.web.support.SessionMessageCountSupport;
 import com.am.server.web.dto.AiSessionAuditSummaryDto;
 import com.am.server.web.dto.AiSessionDto;
@@ -46,6 +49,7 @@ import java.time.Duration;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
@@ -81,6 +85,9 @@ public abstract class AbstractAiSessionIngestService implements MonitorIngestor 
 
     /** 同会话并发 ingest 触发 @Version 冲突时的最大尝试次数(含首次)。耗尽本轮跳过,outbox/下轮自愈。 */
     private static final int MAX_OPTIMISTIC_ATTEMPTS = 3;
+
+    /** 按本次上报的 key 反查已存行时 IN 列表的分块上限（Cursor 单次可带上千条消息，每条两个候选 ref）。 */
+    private static final int IN_CHUNK = 500;
 
     protected final AiSessionRepository sessionRepository;
     protected final AiSessionEventRepository eventRepository;
@@ -128,6 +135,39 @@ public abstract class AbstractAiSessionIngestService implements MonitorIngestor 
         this.messageContentIngestService = messageContentIngestService;
     }
 
+    /**
+     * 只用来读 source_ref 列回填 marker（见 {@link #loadExistingSourceRefs}）。required=false 让单元测试
+     * 不挂也能跑；缺省按"未回填"走含 extra_json 兜底的全量查询。
+     */
+    private SystemConfigService systemConfigService;
+
+    @Autowired(required = false)
+    public void setSystemConfigService(SystemConfigService systemConfigService) {
+        this.systemConfigService = systemConfigService;
+    }
+
+    /** source_ref 列回填完成后恒为 true，之后不再读 marker（true 是单向的：回填不会"反完成"）。 */
+    private volatile boolean sourceRefBackfillDone;
+
+    /**
+     * {@link AiSessionEventSourceRefSchemaPatches#MARKER_KEY} 是否已存在（= 旧行 extra_json 里的 source_ref 已全部物化到列，
+     * 兜底分支恒为空）。{@code find} 读的是 SystemConfigService 的内存缓存，不查库；这里再加一层单向缓存，
+     * 让每个 tick × 每个会话的热路径连 map 查找都省掉。
+     *
+     * <p>注意缓存是启动时加载的：回填 patch 用裸 JDBC 写 marker、不刷新缓存，所以"同一次启动里刚写下 marker"要到
+     * 下次重启才生效（新库首启期间走含兜底的慢路径，功能不受影响）；存量 prod 库 marker 早已在，启动即命中。
+     */
+    boolean sourceRefBackfillDone() {
+        if (sourceRefBackfillDone) {
+            return true;
+        }
+        if (systemConfigService != null
+                && systemConfigService.find(AiSessionEventSourceRefSchemaPatches.MARKER_KEY).isPresent()) {
+            sourceRefBackfillDone = true;
+        }
+        return sourceRefBackfillDone;
+    }
+
     private PlatformTransactionManager transactionManager;
     private TransactionTemplate sessionTxTemplate;
     private AgentProperties agentProperties;
@@ -135,6 +175,19 @@ public abstract class AbstractAiSessionIngestService implements MonitorIngestor 
     @Autowired(required = false)
     public void setAgentProperties(AgentProperties agentProperties) {
         this.agentProperties = agentProperties;
+    }
+
+    /**
+     * token 合理性护栏（会话累计 / delta 上限校验 + 限流告警）。缺省用内置默认上限、不发告警，
+     * 让不挂 Spring 的单测直接构造 ingest service 时行为不变。
+     */
+    private TokenSanityGuard tokenSanityGuard = TokenSanityGuard.withDefaults();
+
+    @Autowired(required = false)
+    public void setTokenSanityGuard(TokenSanityGuard tokenSanityGuard) {
+        if (tokenSanityGuard != null) {
+            this.tokenSanityGuard = tokenSanityGuard;
+        }
     }
 
     @Autowired
@@ -149,6 +202,10 @@ public abstract class AbstractAiSessionIngestService implements MonitorIngestor 
         }
         sessionTxTemplate = new TransactionTemplate(transactionManager);
         sessionTxTemplate.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
+        // 每会话事务限时：DB 变慢时不让上报线程无限期占连接。超时异常由 IngestTimeouts.inTransaction 归一成
+        // TransactionTimedOutException 后一路上抛（AgentReportService / MonitorRouter 都没有 catch）
+        int timeoutSeconds = agentProperties != null ? agentProperties.getIngestSessionTimeoutSeconds() : 10;
+        sessionTxTemplate.setTimeout(timeoutSeconds > 0 ? timeoutSeconds : TransactionDefinition.TIMEOUT_DEFAULT);
     }
 
     /** 单会话 ingest 在独立事务内的产出，供外层汇总 SSE / daily_summary。 */
@@ -257,9 +314,21 @@ public abstract class AbstractAiSessionIngestService implements MonitorIngestor 
         if (sessionTxTemplate == null) {
             return ingestOneSession(incoming, ctx, snapshotCapturedAt, wallNow);
         }
+        // inTransaction：事务 / 语句超时归一成 TransactionTimedOutException 上抛（整包失败、游标不推进、下个 tick 重报），
+        // 且不被"超时语句让 Hikari 关掉连接 → 回滚失败"盖掉；其它异常（含乐观锁）原样抛，交给重试环
         return executeWithOptimisticRetry(
-                () -> sessionTxTemplate.execute(status -> ingestOneSession(incoming, ctx, snapshotCapturedAt, wallNow)),
-                SessionIngestSlice::empty,
+                () -> IngestTimeouts.inTransaction(sessionTxTemplate,
+                        () -> ingestOneSession(incoming, ctx, snapshotCapturedAt, wallNow),
+                        "target=" + targetType() + " session=" + incoming.getSessionId()),
+                () -> {
+                    // 不能返回空切片当成功：这个 HTTP 请求仍会是 200，客户端据此推进该会话的游标，
+                    // 这一拍的消息就再也不会重发（永久丢数据）。改为抛并发冲突：整包 503（GlobalExceptionHandler
+                    // 认 ConcurrencyFailureException），客户端不推进游标、下个 tick 用同一批重报；
+                    // 同一请求里已提交的其它会话靠 external_message_id / source_ref 去重，重报无副作用。
+                    throw new org.springframework.dao.CannotAcquireLockException(
+                            "session ingest optimistic-lock retry exhausted: target=" + targetType()
+                                    + " session=" + incoming.getSessionId());
+                },
                 incoming.getSessionId());
     }
 
@@ -297,7 +366,15 @@ public abstract class AbstractAiSessionIngestService implements MonitorIngestor 
 
         UpsertOutcome outcome = upsertSession(incoming, ctx, snapshotCapturedAt, sseEvents);
         int messagesWritten = writeMessages(outcome.session, incoming, ctx, reconciledSessions);
-        SessionMessageCountSupport.reconcileSessionEntity(outcome.session, messageRepository);
+        // 本拍没写消息时直接恢复上一拍对齐后的计数，不再每拍把 message 表数两遍（见 reconcileAfterIngest）
+        int storedBeforeWrite = outcome.storedBeforeWrite;
+        if (messagesWritten <= 0 && !outcome.storedKnown) {
+            // 上报带了 recent_messages 但全被去重 / 过滤：一行没写，库里行数就是写入前的行数。
+            // 写了消息时 reconcileAfterIngest 恒按 message 表重算，用不到写入前行数，所以不必数。
+            storedBeforeWrite = nz(messageRepository.countByAiSessionId(outcome.session.getId()));
+        }
+        SessionMessageCountSupport.reconcileAfterIngest(outcome.session, messageRepository,
+                storedBeforeWrite, messagesWritten, outcome.countersBeforeUpsert);
         sessionRepository.save(outcome.session);
         Set<String> suppressedChildComposerIds = childComposerIdsFromMessages(outcome.session, incoming);
         sseSessions.put(outcome.session.getId(), outcome.session);
@@ -359,7 +436,9 @@ public abstract class AbstractAiSessionIngestService implements MonitorIngestor 
     }
 
     private void publishSse(List<AiSessionEvent> events, Map<Long, AiSession> sessions) {
-        if (sseHub == null) {
+        // 没人订阅就什么都不做：下面的 ai_session_audit 查询（整实体）和 DTO 组装都在 ingest 线程上，
+        // 而 SseHub#publish 没有订阅者时本来就会丢弃
+        if (sseHub == null || sseHub.size() == 0) {
             return;
         }
         for (AiSessionEvent e : events) {
@@ -427,6 +506,8 @@ public abstract class AbstractAiSessionIngestService implements MonitorIngestor 
         long previousInput = nz(session.getInputTokens());
         long previousOutput = nz(session.getOutputTokens());
         int previousMessages = nz(session.getTotalMessages());
+        SessionMessageCountSupport.SessionCounters countersBeforeUpsert =
+                isNew ? null : SessionMessageCountSupport.SessionCounters.of(session);
 
         session.setCwd(incoming.getCwd());
         session.setCwdHash(incoming.getCwdHash());
@@ -446,22 +527,40 @@ public abstract class AbstractAiSessionIngestService implements MonitorIngestor 
         session.setUserMessages(nz(incoming.getUserMessages()));
         session.setAssistantMessages(nz(incoming.getAssistantMessages()));
         session.setTotalMessages(nz(incoming.getUserMessages()) + nz(incoming.getAssistantMessages()));
-        int storedBeforeWrite = isNew ? 0 : nz(messageRepository.countByAiSessionId(session.getId()));
         boolean cursorAtTail = incoming.getRecentMessages() == null || incoming.getRecentMessages().isEmpty();
+        // 库里已有多少行 message 只有两处要用：游标在尾部时 resolveReportedSnapshot 以它修正陈旧快照；
+        // 本拍一条都没写时 reconcileAfterIngest 据它判断"库里有消息就恢复上一拍对齐的计数"。
+        // 带了 recent_messages（游标不在尾部）时前者用不到（结果恒为上报的快照数），后者要等写完才知道
+        // 有没有写——写了消息就用不到（见 ingestOneSession）。所以这里只在游标在尾部时才数，其余情形按需惰性补数。
+        boolean storedKnown = isNew || cursorAtTail;
+        int storedBeforeWrite = isNew || !cursorAtTail ? 0 : nz(messageRepository.countByAiSessionId(session.getId()));
         session.setReportedSnapshotMessages(BackfillSnapshotSupport.resolveReportedSnapshot(
                 storedBeforeWrite, resolveSnapshotMessageCount(incoming), cursorAtTail));
-        session.setInputTokens(nz(incoming.getInputTokens()));
-        session.setOutputTokens(nz(incoming.getOutputTokens()));
-        session.setCacheCreateTokens(nz(incoming.getCacheCreateTokens()));
-        session.setCacheReadTokens(nz(incoming.getCacheReadTokens()));
+        // 会话累计 token 原样采信客户端值的日子结束了：负数 / 超上限（默认 20 亿，缓存 100 亿）一律不采信，
+        // 保留库内上一次的值并限流告警（见 TokenSanityGuard）。新会话的 previous 为 0。
+        final String extSid = incoming.getSessionId();
+        session.setInputTokens(tokenSanityGuard.acceptSessionTotal(
+                ctx, targetType(), extSid, "input_tokens", incoming.getInputTokens(), previousInput, false));
+        session.setOutputTokens(tokenSanityGuard.acceptSessionTotal(
+                ctx, targetType(), extSid, "output_tokens", incoming.getOutputTokens(), previousOutput, false));
+        session.setCacheCreateTokens(tokenSanityGuard.acceptSessionTotal(
+                ctx, targetType(), extSid, "cache_create_tokens", incoming.getCacheCreateTokens(),
+                nz(session.getCacheCreateTokens()), true));
+        session.setCacheReadTokens(tokenSanityGuard.acceptSessionTotal(
+                ctx, targetType(), extSid, "cache_read_tokens", incoming.getCacheReadTokens(),
+                nz(session.getCacheReadTokens()), true));
 
         onSessionUpsert(session, incoming, isNew);
         evaluateInvalidReason(session);
         sessionRepository.save(session);
 
-        Set<String> sourceRefsInTxn = isNew
+        // 已有 source_ref 集合只被两个逐条增量写入器用来去重；本次既没带 activity_deltas 也没带
+        // recent_messages 时两者都直接返回 0，不必查（这正是每个 tick 里占绝大多数的"没变化的会话"）；
+        // 带了也只反查本次上报会用到的那些 ref（见 loadExistingSourceRefs）。
+        boolean hasPerItemPayload = hasItems(incoming.getActivityDeltas()) || hasItems(incoming.getRecentMessages());
+        Set<String> sourceRefsInTxn = isNew || !hasPerItemPayload
                 ? new HashSet<>()
-                : new HashSet<>(eventRepository.findSourceRefsByAiSessionId(session.getId()));
+                : loadExistingSourceRefs(session.getId(), incoming);
         int deltaEvents = writeActivityDeltasFromClient(session, incoming, sseEvents, sourceRefsInTxn);
         if (deltaEvents == 0 && !isNew) {
             deltaEvents = writeDeltasFromRecentMessages(session, incoming, sseEvents, sourceRefsInTxn);
@@ -516,8 +615,14 @@ public abstract class AbstractAiSessionIngestService implements MonitorIngestor 
             }
 
             if (!hadClientTimedDeltas && !prefersPerItemDeltaPath) {
-                long inputDelta = nz(session.getInputTokens()) - previousInput;
-                long outputDelta = nz(session.getOutputTokens()) - previousOutput;
+                // 快照累计差同样只允许"正向且不超单条上限"：会话累计回落（客户端重启后从膨胀值归位、
+                // Codex 压缩）此前会写出负向 TOKEN_DELTA 进事件流，这里与 clampFallbackMessageDelta 同口径丢弃。
+                long inputDelta = tokenSanityGuard.acceptDelta(guardCtx(session), session.getTargetType(),
+                        session.getExternalSessionId(), "input_tokens_snapshot_delta",
+                        nz(session.getInputTokens()) - previousInput);
+                long outputDelta = tokenSanityGuard.acceptDelta(guardCtx(session), session.getTargetType(),
+                        session.getExternalSessionId(), "output_tokens_snapshot_delta",
+                        nz(session.getOutputTokens()) - previousOutput);
                 if (eventTime != null && (inputDelta != 0 || outputDelta != 0)) {
                     sseEvents.add(writeEvent(session, AiSessionEventType.TOKEN_DELTA, session.getStatus(), null,
                             inputDelta, outputDelta, 0, eventTime, null, sourceRefsInTxn));
@@ -577,7 +682,7 @@ public abstract class AbstractAiSessionIngestService implements MonitorIngestor 
                 }
             }
         }
-        return new UpsertOutcome(session, eventsWritten);
+        return new UpsertOutcome(session, eventsWritten, storedBeforeWrite, storedKnown, countersBeforeUpsert);
     }
 
     /**
@@ -598,8 +703,11 @@ public abstract class AbstractAiSessionIngestService implements MonitorIngestor 
                     && hasSourceRefEvent(ref, sourceRefsInTxn)) {
                 continue;
             }
-            long inD = nz(d.getInputTokensDelta());
-            long outD = nz(d.getOutputTokensDelta());
+            // 单条增量的合理性：超上限（默认 5 亿）/ 负数直接丢弃（记 0），见 TokenSanityGuard。
+            long inD = tokenSanityGuard.acceptDelta(guardCtx(session), session.getTargetType(),
+                    session.getExternalSessionId(), "input_tokens_delta", d.getInputTokensDelta());
+            long outD = tokenSanityGuard.acceptDelta(guardCtx(session), session.getTargetType(),
+                    session.getExternalSessionId(), "output_tokens_delta", d.getOutputTokensDelta());
             // 服务端兜底：客户端累计计数回退（Codex 压缩 / 重置）时可能下发负向 token 增量，
             // 老版本 agent 不会立即升级，这里裁 0 防止「今日 Token」求和变负、前端越界。
             // 与 clampFallbackMessageDelta「禁止负向事件」同口径。
@@ -641,8 +749,12 @@ public abstract class AbstractAiSessionIngestService implements MonitorIngestor 
             if (hasSourceRefEvent(ref, sourceRefsInTxn)) {
                 continue;
             }
-            long inD = nz(m.getInputTokens() == null ? null : m.getInputTokens().longValue());
-            long outD = nz(m.getOutputTokens() == null ? null : m.getOutputTokens().longValue());
+            long inD = tokenSanityGuard.acceptDelta(guardCtx(session), session.getTargetType(),
+                    session.getExternalSessionId(), "message_input_tokens",
+                    m.getInputTokens() == null ? null : m.getInputTokens().longValue());
+            long outD = tokenSanityGuard.acceptDelta(guardCtx(session), session.getTargetType(),
+                    session.getExternalSessionId(), "message_output_tokens",
+                    m.getOutputTokens() == null ? null : m.getOutputTokens().longValue());
             if (inD > 0 || outD > 0) {
                 sseEvents.add(writeEvent(session, AiSessionEventType.TOKEN_DELTA, session.getStatus(), null,
                         inD, outD, 0, m.getTimestamp(), ref, sourceRefsInTxn));
@@ -687,6 +799,69 @@ public abstract class AbstractAiSessionIngestService implements MonitorIngestor 
         return eventRepository.save(event);
     }
 
+    /**
+     * 预载去重用的已存 source_ref。{@link #hasSourceRefEvent} 只会被问到 activity_delta 的 ref / ref+":msg"
+     * 与 recent_message 的 external_id / external_id+":msg"（TOOL_CALL 去重走 existingToolKeys，不查这个集合），
+     * 所以只把这些 key 在库里的命中取回（idx_session_sourceref 逐个定位），不再把整段会话的 ref 读进内存。
+     *
+     * <p>extra_json 兜底分支只服务 P3-3a 物化前的旧行：无索引可用、得扫该会话全部空 ref 事件。现行代码已不写
+     * extra_json，回填跑完一整遍才写 marker（{@link AiSessionEventSourceRefSchemaPatches#MARKER_KEY}），
+     * 之后兜底分支恒为空；marker 还不存在（回填失败 / 未跑完）时仍走原来的全量查询。
+     */
+    Set<String> loadExistingSourceRefs(Long sessionId, MonitorSessionDto incoming) {
+        if (!sourceRefBackfillDone()) {
+            return new HashSet<>(eventRepository.findSourceRefsByAiSessionId(sessionId));
+        }
+        Set<String> found = new HashSet<>();
+        for (List<String> chunk : chunks(candidateSourceRefs(incoming))) {
+            found.addAll(eventRepository.findSourceRefsByAiSessionIdAndSourceRefIn(sessionId, chunk));
+        }
+        return found;
+    }
+
+    /** 本次上报里可能被 {@link #hasSourceRefEvent} 查到的全部 ref（见 writeActivityDeltasFromClient / writeDeltasFromRecentMessages）。 */
+    static Set<String> candidateSourceRefs(MonitorSessionDto incoming) {
+        Set<String> out = new LinkedHashSet<>();
+        if (incoming.getActivityDeltas() != null) {
+            for (ActivityDeltaDto d : incoming.getActivityDeltas()) {
+                if (d != null) {
+                    addRefWithMsgVariant(out, d.getSourceRef());
+                }
+            }
+        }
+        if (incoming.getRecentMessages() != null) {
+            for (ConversationMessageDto m : incoming.getRecentMessages()) {
+                if (m != null) {
+                    addRefWithMsgVariant(out, m.getExternalMessageId());
+                }
+            }
+        }
+        return out;
+    }
+
+    private static void addRefWithMsgVariant(Set<String> out, String ref) {
+        if (ref != null && !ref.isBlank()) {
+            out.add(ref);
+            out.add(ref + ":msg");
+        }
+    }
+
+    private static List<List<String>> chunks(Collection<String> values) {
+        List<List<String>> out = new ArrayList<>();
+        List<String> cur = new ArrayList<>();
+        for (String v : values) {
+            cur.add(v);
+            if (cur.size() == IN_CHUNK) {
+                out.add(cur);
+                cur = new ArrayList<>();
+            }
+        }
+        if (!cur.isEmpty()) {
+            out.add(cur);
+        }
+        return out;
+    }
+
     private boolean hasSourceRefEvent(String sourceRef, Set<String> sourceRefsInTxn) {
         return sourceRefsInTxn.contains(sourceRef);
     }
@@ -708,7 +883,23 @@ public abstract class AbstractAiSessionIngestService implements MonitorIngestor 
         if (incoming.getRecentMessages() != null && !incoming.getRecentMessages().isEmpty()) {
             return true;
         }
-        return sessionId != null && eventRepository.countByAiSessionIdWithAnySourceRef(sessionId) > 0;
+        if (sessionId == null) {
+            return false;
+        }
+        // marker 已在：旧行兜底（JSON_EXTRACT 扫该会话全部空 ref 事件）恒为空，只走 idx_session_sourceref 的索引探测。
+        // 没有物化 ref 的会话（只有 SESSION_OPEN / STATUS_CHANGE 之类）以前每个 tick 都白白跑一遍兜底扫描。
+        return sourceRefBackfillDone()
+                ? eventRepository.existsMaterializedSourceRef(sessionId)
+                : eventRepository.existsAnySourceRef(sessionId);
+    }
+
+    private static boolean hasItems(java.util.Collection<?> c) {
+        return c != null && !c.isEmpty();
+    }
+
+    /** token 护栏日志 / 告警用的上报身份：取会话创建时的 agent / user / host（与本次上报者同一设备）。 */
+    private static SignatureContext guardCtx(AiSession session) {
+        return new SignatureContext(session.getAgentId(), session.getUserCode(), session.getHostHash());
     }
 
     /** 快照累计 fallback 只允许正向消息增量；计数回退是解析 artifact，不应进 event 流。 */
@@ -727,14 +918,25 @@ public abstract class AbstractAiSessionIngestService implements MonitorIngestor 
             return 0;
         }
         int seq = messageRepository.maxSequenceNoByAiSessionId(session.getId());
+        // 新消息的 sequence_no 从 max+1 起追加：NL skill 归因只需从这之前最后一轮重算（见 reconcileSessionFrom）
+        final int firstNewSeq = seq + 1;
         int written = 0;
         Set<String> seen = new HashSet<>();
-        // 一次把已存消息的 (external_id, conversation_order, message_time) 取全，
-        // 好在内存里判断要不要 patch —— 见 findMessageOrderByAiSessionId 的说明。
+        // 把本次上报里出现的 external_id 在库里的 (conversation_order, message_time) 一次取回，
+        // 好在内存里判断要不要 patch —— 见 findMessageOrderByAiSessionId 的说明。下面只会按这些 id 查，
+        // 所以只反查它们（uk_session_extmsg 逐个定位），不再把整段会话的已存消息都读回来。
+        Set<String> payloadExternalIds = new LinkedHashSet<>();
+        for (ConversationMessageDto m : incoming.getRecentMessages()) {
+            if (m != null && m.getExternalMessageId() != null) {
+                payloadExternalIds.add(m.getExternalMessageId());
+            }
+        }
         Map<String, AiSessionMessageRepository.MessageOrderRow> existingByExternalId = new HashMap<>();
-        for (AiSessionMessageRepository.MessageOrderRow row
-                : messageRepository.findMessageOrderByAiSessionId(session.getId())) {
-            existingByExternalId.put(row.getExternalMessageId(), row);
+        for (List<String> chunk : chunks(payloadExternalIds)) {
+            for (AiSessionMessageRepository.MessageOrderRow row
+                    : messageRepository.findMessageOrderByAiSessionIdAndExternalMessageIdIn(session.getId(), chunk)) {
+                existingByExternalId.put(row.getExternalMessageId(), row);
+            }
         }
         Set<String> existingExternalIds = new HashSet<>(existingByExternalId.keySet());
 
@@ -765,8 +967,12 @@ public abstract class AbstractAiSessionIngestService implements MonitorIngestor 
             msg.setRole(m.getRole() == null ? "user" : m.getRole());
             msg.setSequenceNo(++seq);
             msg.setToolName(m.getToolName());
-            msg.setInputTokens(nz(m.getInputTokens()));
-            msg.setOutputTokens(nz(m.getOutputTokens()));
+            msg.setInputTokens((int) tokenSanityGuard.acceptDelta(guardCtx(session), session.getTargetType(),
+                    session.getExternalSessionId(), "message_input_tokens",
+                    m.getInputTokens() == null ? null : m.getInputTokens().longValue()));
+            msg.setOutputTokens((int) tokenSanityGuard.acceptDelta(guardCtx(session), session.getTargetType(),
+                    session.getExternalSessionId(), "message_output_tokens",
+                    m.getOutputTokens() == null ? null : m.getOutputTokens().longValue()));
             msg.setMessageTime(or(m.getTimestamp(), session.getLastActivity()));
             if (m.getConversationOrder() != null && m.getConversationOrder() > 0) {
                 msg.setConversationOrder(m.getConversationOrder());
@@ -791,6 +997,15 @@ public abstract class AbstractAiSessionIngestService implements MonitorIngestor 
                     msg.setIngestVersion(0);
                 }
             } catch (Exception ex) {
+                // 过载类失败（连接池 / 锁等待 / 死锁 / 事务超时，多发生在 storeBlob 的仓库调用里）不是"这条消息坏了"：
+                // 吞掉并降级成 text_only 会静默丢掉结构化内容，且事务多半以 UnexpectedRollbackException 收场、
+                // 盖住真正的原因。让它冒泡成 503，客户端不推进游标、下个 tick 重报。
+                if (OverloadFailures.isOverload(ex) || IngestTimeouts.isTimeout(ex)) {
+                    if (ex instanceof RuntimeException re) {
+                        throw re;
+                    }
+                    throw new IllegalStateException("prepare message content failed (overload)", ex);
+                }
                 log.warn("prepare message content failed session={} extId={}: {}",
                         session.getId(), externalId, ex.getMessage());
                 msg.setContentText(m.getText());
@@ -816,7 +1031,7 @@ public abstract class AbstractAiSessionIngestService implements MonitorIngestor 
             continue;
         }
         if (written > 0 && reconciledSessions.add(session.getId())) {
-            NlSkillAttributionSupport.reconcileSession(messageRepository, session.getId());
+            NlSkillAttributionSupport.reconcileSessionFrom(messageRepository, session.getId(), firstNewSeq);
         }
         return written;
     }
@@ -1004,10 +1219,20 @@ public abstract class AbstractAiSessionIngestService implements MonitorIngestor 
     private static class UpsertOutcome {
         final AiSession session;
         final int eventsWritten;
+        /** 本拍写入消息前该会话已入库的 message 行数（新会话 0；{@link #storedKnown}=false 时未查，值无意义）。 */
+        final int storedBeforeWrite;
+        /** {@link #storedBeforeWrite} 是否已经查过（新会话 / 游标在尾部）；否则要用时再按需补数。 */
+        final boolean storedKnown;
+        /** Agent 快照覆写前的会话计数（新会话 null）。 */
+        final SessionMessageCountSupport.SessionCounters countersBeforeUpsert;
 
-        UpsertOutcome(AiSession session, int eventsWritten) {
+        UpsertOutcome(AiSession session, int eventsWritten, int storedBeforeWrite, boolean storedKnown,
+                      SessionMessageCountSupport.SessionCounters countersBeforeUpsert) {
             this.session = session;
             this.eventsWritten = eventsWritten;
+            this.storedBeforeWrite = storedBeforeWrite;
+            this.storedKnown = storedKnown;
+            this.countersBeforeUpsert = countersBeforeUpsert;
         }
     }
 }

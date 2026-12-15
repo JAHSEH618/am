@@ -6,6 +6,13 @@ import { BrowserRouter } from 'react-router-dom';
 import App from './App';
 import './styles/global.css';
 import { indigo, semantic, ink, surface, border, radius, shadow, fontFamily, fontSize } from './styles/tokens';
+import axios from 'axios';
+
+// 切时间窗时被取消的旧请求（见 api/client.ts）会以 CanceledError 拒绝；调用方多数只挂 then/finally，
+// 这里吞掉这类预期内的拒绝，免得每次切换都在控制台刷 "Uncaught (in promise)"。
+window.addEventListener('unhandledrejection', (e) => {
+  if (axios.isCancel(e.reason)) e.preventDefault();
+});
 
 // 全局 design tokens（v3 · Apple-native / indigo）。统一从 styles/tokens.ts 取值，
 // 与 global.css 的 :root 变量同源。
@@ -61,7 +68,7 @@ const themeConfig: Parameters<typeof ConfigProvider>[0]['theme'] = {
       paddingLG: 16,
       borderRadiusLG: 8,
     },
-    // 表格：sticky thead 由 .am-sticky-table 接管；这里只统一行高
+    // 表格：吸顶表头走 Table 的 sticky={STICKY_HEADER}（utils/table）；这里只统一行高
     Table: {
       headerBg: surface.sunken,
       headerColor: ink[2],

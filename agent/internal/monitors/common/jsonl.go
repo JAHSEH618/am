@@ -5,6 +5,7 @@ package common
 
 import (
 	"bufio"
+	"bytes"
 	"errors"
 	"io/fs"
 	"os"
@@ -12,6 +13,8 @@ import (
 	"runtime"
 	"sync"
 	"time"
+
+	"github.com/am/aiwatch-agent/internal/logger"
 )
 
 // FileCache 维护单个 JSONL 文件的"已解析到第几字节 + 上次 mtime + 缓存好的会话快照"。
@@ -92,6 +95,43 @@ func (c *FileCache[V]) Prune(seen map[string]struct{}) {
 	c.mu.Unlock()
 }
 
+// FilterFreshGroups 在解析之前按文件 mtime 丢掉 lookback 窗口外的历史会话文件，返回应继续处理的路径（保持输入顺序）。
+//
+// 依据：会话文件只追加写，mtime ≥ 文件里最后一条记录的时间；mtime 早于 cutoff 的会话，其
+// LastActivity 也早于 cutoff，解析完同样会被 Snapshot 的窗口过滤掉。提前跳过既省 IO/CPU，也让
+// FileCache 只缓存窗口内的会话——之前每个 provider 会把磁盘上全部历史会话（每个最多上千条消息正文、
+// 含图片）解析后常驻内存，重度用户的 aiwatchd 因此动辄数百 MB。
+//
+// groupKey 把主会话文件与其子 agent 文件映射到同一个键：组内任一文件在窗口内就整组保留，
+// 避免"续聊的父会话在窗口内、旧 subagent 文件不在"时父会话 token 合计缩水。groupKey 为 nil 时逐文件判定。
+// cutoff 为零值时不过滤；stat 失败的文件保留（交给解析器自行处理）。
+func FilterFreshGroups(paths []string, groupKey func(string) string, cutoff time.Time) []string {
+	if cutoff.IsZero() || len(paths) == 0 {
+		return paths
+	}
+	if groupKey == nil {
+		groupKey = func(p string) string { return p }
+	}
+	fresh := make(map[string]bool, len(paths))
+	for _, p := range paths {
+		k := groupKey(p)
+		if fresh[k] {
+			continue
+		}
+		info, err := os.Stat(p)
+		if err != nil || !info.ModTime().Before(cutoff) {
+			fresh[k] = true
+		}
+	}
+	out := paths[:0:0]
+	for _, p := range paths {
+		if fresh[groupKey(p)] {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
 // ScanLine 是流式 JSONL 行扫描的回调签名。返回 false 终止扫描。
 //
 //	line  当前行的字节切片（仅在回调内有效，调用方需要持久化时必须 copy）
@@ -100,7 +140,8 @@ type ScanLine func(line []byte, totalBytes int64) bool
 
 // ScanJSONL 从 path 的 startOffset 字节处开始按行扫描 JSONL。
 //
-//	maxLine  单行最大字节数（Cursor / Claude assistant 大段输出可能超 1 MB），建议 4 << 20
+//	maxLine  单行最大字节数（Cursor / Claude assistant 大段输出可能超 1 MB），建议 4 << 20；
+//	         超过的行整行丢弃（不回调）并越过继续扫描，未以换行结尾的超长行留待下次
 //	cb       每读到一行调用一次，返回 false 立刻退出
 //
 // 返回:
@@ -127,16 +168,54 @@ func ScanJSONL(path string, startOffset int64, maxLine int, cb ScanLine) (consum
 	if maxLine <= 0 {
 		maxLine = 4 << 20
 	}
-	scanner.Buffer(make([]byte, 0, 64<<10), maxLine)
+	const initBuf = 64 << 10
+	scanner.Buffer(make([]byte, 0, initBuf), maxLine)
+	// Scanner 的实际行长上限是 max(maxLine, cap(buf))：缓冲区涨到这么满还没有换行，下一步就是 ErrTooLong。
+	limit := max(maxLine, initBuf)
 
+	// 超长行不能让 Scanner 报 ErrTooLong 后停在行首：那样 consumed 永远卡在这一行之前，文件每变一次就
+	// 重读这 4MB、且其后的行再也解析不到。这里在切分函数里把超长行丢弃到下一个 '\n' 为止并继续；
+	// 若到 EOF 仍没有换行（这行还在写），consumed 回退到行首，下次再来。
+	// consumed 按切分函数的 advance 精确累加（含 "\r\n"），不再按"行长 + 1"估算。
 	consumed = startOffset
+	skipFrom := int64(-1) // >=0：正在丢弃从该偏移开始的超长行
+	var skippedLines int
+	var skippedBytes int64
+	scanner.Split(func(data []byte, atEOF bool) (int, []byte, error) {
+		if skipFrom >= 0 {
+			if i := bytes.IndexByte(data, '\n'); i >= 0 {
+				consumed += int64(i + 1)
+				skippedLines++
+				skippedBytes += consumed - skipFrom
+				skipFrom = -1
+				return i + 1, nil, nil
+			}
+			if atEOF {
+				return 0, nil, nil // 超长行尚未写完：Scan 随即结束，下面把 consumed 回退到行首
+			}
+			consumed += int64(len(data))
+			return len(data), nil, nil
+		}
+		advance, token, err := bufio.ScanLines(data, atEOF)
+		if advance == 0 && token == nil && err == nil && len(data) >= limit {
+			skipFrom = consumed
+			consumed += int64(len(data))
+			return len(data), nil, nil
+		}
+		consumed += int64(advance)
+		return advance, token, err
+	})
 	for scanner.Scan() {
-		line := scanner.Bytes()
-		consumed += int64(len(line)) + 1 // +1 for \n stripped by Scanner
 		parsed = true
-		if !cb(line, consumed) {
+		if !cb(scanner.Bytes(), consumed) {
 			break
 		}
+	}
+	if skipFrom >= 0 {
+		consumed = skipFrom
+	}
+	if skippedLines > 0 {
+		logger.Infof("jsonl: skipped %d line(s) over %d bytes (%d bytes total) in %s", skippedLines, limit, skippedBytes, path)
 	}
 	if err := scanner.Err(); err != nil && !errors.Is(err, bufio.ErrTooLong) {
 		return consumed, parsed, err

@@ -191,7 +191,9 @@ CREATE TABLE IF NOT EXISTS work_session
     KEY idx_repo_start (repo_url, start_time),
     KEY idx_status (status),
     -- dashboard /overview 的 aggregateTodaySeconds 按 updated_time 切今日窗口；无此索引则每次请求全表扫。
-    KEY idx_updated_time (updated_time)
+    KEY idx_updated_time (updated_time),
+    -- 每次 /agent/report 取该 agent 当前 OPEN 的 work_session（WorkSessionService.advance）。
+    KEY idx_agent_status_start (agent_id, status, start_time)
 ) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_unicode_ci COMMENT '工作会话';
 
 -- 员工日汇总：(user_code, work_date) 唯一
@@ -362,6 +364,7 @@ CREATE TABLE IF NOT EXISTS ai_session
     KEY idx_started (started_at),
     KEY idx_last_activity (last_activity),
     KEY idx_agent_id (agent_id),
+    KEY idx_agent_last (agent_id, last_activity),
     KEY idx_insight_audit (insight_audit_status, id),
     KEY idx_target_last_invalid (target_type, last_activity, invalid_reason),
     KEY idx_target_status (target_type, status),
@@ -392,7 +395,10 @@ CREATE TABLE IF NOT EXISTS ai_session_event
     KEY idx_tool_name (tool_name),
     KEY idx_event_time (event_time),
     KEY idx_target_event_time (target_type, event_time),
-    KEY idx_session_sourceref (ai_session_id, source_ref)
+    KEY idx_session_sourceref (ai_session_id, source_ref),
+    -- 控制台整窗聚合覆盖索引（存量库由 CoveringIndexBuilder 夜间在线补建）
+    KEY idx_window_cover (target_type, event_time, event_type, ai_session_id, user_code,
+                          tokens_delta, input_tokens_delta, output_tokens_delta, messages_delta)
 ) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_unicode_ci COMMENT 'AI 会话活动事件流水';
 
 -- ai_session_message：external_message_id 是去重锚点。
@@ -428,7 +434,10 @@ CREATE TABLE IF NOT EXISTS ai_session_message
     KEY idx_session_seq (ai_session_id, sequence_no),
     KEY idx_user_time (user_code, message_time),
     KEY idx_message_time (message_time),
-    KEY idx_target_message_time (target_type, message_time)
+    KEY idx_target_message_time (target_type, message_time),
+    -- 控制台整窗聚合覆盖索引（存量库由 CoveringIndexBuilder 夜间在线补建）
+    KEY idx_window_cover (target_type, message_time, ai_session_id, user_code, role,
+                          slash_command_count, slash_skill_count)
 ) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_unicode_ci COMMENT 'AI 会话消息原文';
 
 CREATE TABLE IF NOT EXISTS ai_session_message_blob
@@ -874,8 +883,8 @@ VALUES
 
 -- ============================================================================
 -- id 预分配序列表(P3-3b):高写表 IDENTITY→@TableGenerator 解锁 JDBC 批量 INSERT。
--- 种子 next_val = 各表当前 MAX(id)+1000 缓冲,避免与既有行撞主键(缓冲 >> allocationSize=50,
--- 任何 pooled 优化器语义下首块 id 都 > MAX(id))。INSERT IGNORE 幂等:行已存在则跳过
+-- 种子 next_val = 各表当前 MAX(id)+1000 缓冲,避免与既有行撞主键(表里存的是「已预留的最高 id」，
+-- 首块 = (next_val, next_val+allocationSize]，恒 > MAX(id)，与 allocationSize 取值无关；见 domain/IdAllocation)。INSERT IGNORE 幂等:行已存在则跳过
 -- (app 已接管 next_val,勿覆盖)。⚠️ 存量 prod 库升级须在 app 启动前先跑本段种子(见计划部署节)。
 -- ============================================================================
 CREATE TABLE IF NOT EXISTS id_sequences

@@ -1,5 +1,6 @@
 package com.am.server.aggregator;
 
+import com.am.server.common.TokenSanitySupport;
 import com.am.server.domain.ai.AiSession;
 import com.am.server.domain.ai.AiSessionEvent;
 import com.am.server.domain.ai.AiSessionEventRepository;
@@ -20,6 +21,7 @@ import lombok.RequiredArgsConstructor;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.annotation.Lazy;
 import org.springframework.stereotype.Component;
 import org.springframework.transaction.annotation.Transactional;
@@ -94,6 +96,17 @@ public class DailySummaryAggregator {
     @Autowired
     @Lazy
     private DailySummaryAggregator self;
+
+    /**
+     * 汇总层 token 护栏（与 ingest 入口共用 {@code aiwatch.ingest.max-session-tokens}）：单会话 input / output
+     * 任一超过它（或为负）即视为坏值会话，整块跳过；跳过后单用户单日之和仍超过 {@link #maxUserDailyTokens} 则封顶。
+     * 见 {@link TokenSanitySupport#sumUserDay}。非 final + 初始值，保证单测里 {@code new} 出来也有默认上限。
+     */
+    @Value("${aiwatch.ingest.max-session-tokens:" + TokenSanitySupport.DEFAULT_MAX_SESSION_TOKENS + "}")
+    private long maxSessionTokens = TokenSanitySupport.DEFAULT_MAX_SESSION_TOKENS;
+
+    @Value("${aiwatch.aggregate.max-user-daily-tokens:" + TokenSanitySupport.DEFAULT_MAX_USER_DAILY_TOKENS + "}")
+    private long maxUserDailyTokens = TokenSanitySupport.DEFAULT_MAX_USER_DAILY_TOKENS;
 
     /** 计算"首次响应"时认为超过这个值就是异常会话（用户开了又消息不连贯），不入平均 */
     private static final long FIRST_RESPONSE_OUTLIER_MS = 30 * 60 * 1000L;
@@ -184,7 +197,16 @@ public class DailySummaryAggregator {
      * 被合并成 1 次实际 aggregate，避免高频上报压垮 DB。
      */
     private static final long REFRESH_DEBOUNCE_MS = 15_000L;
+    /**
+     * 防抖最长等待：纯尾随防抖在持续上报下会被无限顺延（每次 ingest 都取消重排），"今天"一直不刷新，
+     * 页面只好在请求线程里现场全量重算。自该日第一次入队起最多等这么久就必须跑一次。
+     */
+    private static final long REFRESH_MAX_WAIT_MS = 60_000L;
     private final ConcurrentHashMap<LocalDate, ScheduledFuture<?>> pendingRefresh = new ConcurrentHashMap<>();
+    /** 该日当前这轮防抖的首次入队时刻（毫秒），任务开跑时清除。 */
+    private final ConcurrentHashMap<LocalDate, Long> pendingSince = new ConcurrentHashMap<>();
+    /** {@link #ensureFreshAsync} 的 per-date single-flight：已排队 / 在跑的日期不再重复提交。 */
+    private final Set<LocalDate> asyncFreshInFlight = ConcurrentHashMap.newKeySet();
     /** 与 {@link #pendingRefresh} 同键:该日 debounce 窗口内累积的受影响 user 并集,任务触发时 drain。 */
     private final ConcurrentHashMap<LocalDate, Set<String>> pendingUsers = new ConcurrentHashMap<>();
     /**
@@ -254,16 +276,20 @@ public class DailySummaryAggregator {
             if (prev != null) {
                 prev.cancel(false);
             }
+            long now = System.currentTimeMillis();
+            long since = pendingSince.computeIfAbsent(date, k -> now);
+            long delay = debounceDelayMs(since, now);
             return refreshExecutor.schedule(() -> {
+                pendingSince.remove(date);
                 boolean full = pendingFull.remove(date);
                 Set<String> users = pendingUsers.remove(date);
                 try {
-                    int n;
-                    if (full) {
-                        n = self.aggregate(date);
-                    } else {
-                        n = (users == null || users.isEmpty()) ? 0 : self.aggregate(date, users);
-                    }
+                    int n = withDateLock(date, () -> {
+                        if (full) {
+                            return self.aggregate(date);
+                        }
+                        return (users == null || users.isEmpty()) ? 0 : self.aggregate(date, users);
+                    });
                     lastAggregatedAt.put(date, LocalDateTime.now());
                     if (n > 0) {
                         log.debug("daily summary refreshed (debounced, {}): date={} users={}",
@@ -274,8 +300,14 @@ public class DailySummaryAggregator {
                 } finally {
                     pendingRefresh.remove(date);
                 }
-            }, REFRESH_DEBOUNCE_MS, TimeUnit.MILLISECONDS);
+            }, delay, TimeUnit.MILLISECONDS);
         });
+    }
+
+    /** 尾随防抖延迟，但不超过"首次入队 + 最长等待"。 */
+    static long debounceDelayMs(long sinceMs, long nowMs) {
+        long untilMaxWait = sinceMs + REFRESH_MAX_WAIT_MS - nowMs;
+        return Math.max(0L, Math.min(REFRESH_DEBOUNCE_MS, untilMaxWait));
     }
 
     /**
@@ -286,7 +318,7 @@ public class DailySummaryAggregator {
     public void dailyJob() {
         LocalDate yesterday = LocalDate.now().minusDays(1);
         try {
-            int touched = self.aggregate(yesterday);
+            int touched = withDateLock(yesterday, () -> self.aggregate(yesterday));
             log.info("daily summary aggregated: date={} users={}", yesterday, touched);
         } catch (Exception e) {
             log.error("daily summary aggregate failed: date={}", yesterday, e);
@@ -305,9 +337,11 @@ public class DailySummaryAggregator {
         LocalDate today = LocalDate.now();
         LocalDate yesterday = today.minusDays(1);
         try {
-            int t = self.aggregate(today);
-            int y = self.aggregate(yesterday);
+            // 与 ensureFresh / 防抖追新共用 per-date 锁：同一天不并发重算（并发时两边都 saveAll 同一
+            // (user, date) 行，要么撞唯一键要么互相覆盖，还白白多扫一遍当日事件 / 消息）。
+            int t = withDateLock(today, () -> self.aggregate(today));
             lastAggregatedAt.put(today, LocalDateTime.now());
+            int y = withDateLock(yesterday, () -> self.aggregate(yesterday));
             lastAggregatedAt.put(yesterday, LocalDateTime.now());
             log.info("hourly daily summary aggregated: today={} users={} yesterday={} users={}",
                     today, t, yesterday, y);
@@ -317,23 +351,21 @@ public class DailySummaryAggregator {
     }
 
     /**
-     * 节流的"按需聚合"。员工数据 / 报告页查询前主动调用，确保看到的 daily_summary 数据接近实时。
+     * 节流的"按需聚合"（同步）：在调用线程里把该日 daily_summary 算到最新。
      *
-     * <p>锁粒度：per-date。不同日期可以并发跑 aggregate（典型场景是用户打开员工详情时
-     * 按窗口逐天 ensureFresh，多个用户访问不同窗口不会互相阻塞）。同一日期仍串行，
-     * 通过双检 TTL 让重复请求快速跳过。
+     * <p>页面请求不要用这个——整日全员重算在忙时是秒级到十秒级，前端 15s 超时后请求线程还占着连接继续算。
+     * 页面走 {@link #ensureFreshAsync}。
+     *
+     * <p>锁粒度：per-date，与 hourly / daily / 防抖追新共用。同一日期串行，双检 TTL 让重复请求快速跳过。
      */
     public boolean ensureFresh(LocalDate date, Duration ttl) {
         // 快速路径：TTL 内直接跳过，绝大多数稳态请求走这里
-        LocalDateTime last = lastAggregatedAt.get(date);
-        if (last != null && Duration.between(last, LocalDateTime.now()).compareTo(ttl) < 0) {
+        if (isFresh(date, ttl)) {
             return false;
         }
-        Object lock = ensureFreshLocks.computeIfAbsent(date, d -> new Object());
-        synchronized (lock) {
+        return withDateLock(date, () -> {
             // 进锁后双检——前一个等锁者刚算完，TTL 内的就别重复算了
-            last = lastAggregatedAt.get(date);
-            if (last != null && Duration.between(last, LocalDateTime.now()).compareTo(ttl) < 0) {
+            if (isFresh(date, ttl)) {
                 return false;
             }
             try {
@@ -344,6 +376,44 @@ public class DailySummaryAggregator {
                 log.warn("ensureFresh aggregate failed: date={} reason={}", date, e.toString());
                 return false;
             }
+        });
+    }
+
+    /**
+     * 页面用的"按需聚合"：过期就把重算丢到后台（per-date single-flight），立即返回，页面读现有快照。
+     * 配合防抖最长等待（{@link #REFRESH_MAX_WAIT_MS}），忙时快照滞后通常在一分钟内。
+     *
+     * @return 是否新提交了一次后台重算
+     */
+    public boolean ensureFreshAsync(LocalDate date, Duration ttl) {
+        if (isFresh(date, ttl) || !asyncFreshInFlight.add(date)) {
+            return false;
+        }
+        try {
+            refreshExecutor.execute(() -> {
+                try {
+                    ensureFresh(date, ttl);
+                } finally {
+                    asyncFreshInFlight.remove(date);
+                }
+            });
+            return true;
+        } catch (RuntimeException e) {
+            asyncFreshInFlight.remove(date);
+            log.warn("ensureFreshAsync submit failed: date={} reason={}", date, e.toString());
+            return false;
+        }
+    }
+
+    private boolean isFresh(LocalDate date, Duration ttl) {
+        LocalDateTime last = lastAggregatedAt.get(date);
+        return last != null && Duration.between(last, LocalDateTime.now()).compareTo(ttl) < 0;
+    }
+
+    private <T> T withDateLock(LocalDate date, java.util.function.Supplier<T> body) {
+        Object lock = ensureFreshLocks.computeIfAbsent(date, d -> new Object());
+        synchronized (lock) {
+            return body.get();
         }
     }
 
@@ -435,6 +505,79 @@ public class DailySummaryAggregator {
     }
 
     /**
+     * 单用户单日 token 汇总（带护栏）。
+     *
+     * <p>快速路径：一条 {@code SUM(input_tokens) / SUM(output_tokens)}，与护栏出现之前完全一致（零额外查询）。
+     * 复核路径：SUM 超过 {@link #maxSessionTokens}（说明可能混入了坏值会话，例如 pre-1.3.3 客户端每个 tick 原地累加
+     * 子 agent token 导致的万亿级累计值）才逐会话读出 {@code [id, input, output]}，按
+     * {@link TokenSanitySupport#sumUserDay} 的策略<b>跳过异常会话 + 单日封顶</b>，并打 ERROR 日志。
+     * 坏值会话在库里保持原样（保留取证证据），只是不再进入趋势图 / 员工数据；修复脚本见 {@code scripts/sql/}。
+     *
+     * @return {@code [totalInput, totalOutput]}
+     */
+    private long[] sumTokensGuarded(String userCode, LocalDateTime dayStart, LocalDateTime dayEnd,
+                                    java.util.Collection<String> activeTypes) {
+        long in = 0L;
+        long out = 0L;
+        List<Object[]> tokenRows = sessionRepository
+                .sumTokensByUserInLastActivityWindowAndTargetTypeIn(userCode, dayStart, dayEnd, activeTypes);
+        if (!tokenRows.isEmpty()) {
+            Object[] row = tokenRows.get(0);
+            in = row.length > 0 ? toLong(row[0]) : 0L;
+            out = row.length > 1 ? toLong(row[1]) : 0L;
+        }
+        if (in >= 0 && out >= 0 && in <= maxSessionTokens && out <= maxSessionTokens) {
+            return new long[]{in, out};
+        }
+
+        List<TokenSanitySupport.SessionTokens> slices = new ArrayList<>();
+        for (Object[] r : sessionRepository.findTokenSlicesByUserAndLastActivityWindowAndTargetTypeIn(
+                userCode, dayStart, dayEnd, activeTypes)) {
+            if (r == null || r.length < 3) {
+                continue;
+            }
+            slices.add(new TokenSanitySupport.SessionTokens(
+                    r[0] instanceof Number n ? n.longValue() : null, toLong(r[1]), toLong(r[2])));
+        }
+        TokenSanitySupport.DayTotals totals = TokenSanitySupport.sumUserDay(
+                slices, new TokenSanitySupport.Limits(maxSessionTokens, maxUserDailyTokens));
+        if (totals.anomalous() && shouldLogTokenAnomaly(userCode, dayStart.toLocalDate())) {
+            log.error("daily_summary token anomaly: date={} user={} rawSumInput={} rawSumOutput={} "
+                            + "skippedSessions={} (limit/session={}) userDayClamped(in={},out={}, limit={}) "
+                            + "-> adopted input={} output={}; skipped(top {})={}",
+                    dayStart.toLocalDate(), userCode, in, out,
+                    totals.skipped().size(), maxSessionTokens,
+                    totals.inputClamped(), totals.outputClamped(), maxUserDailyTokens,
+                    totals.input(), totals.output(),
+                    Math.min(10, totals.skipped().size()),
+                    totals.skipped().stream().limit(10)
+                            .map(s -> "{id=" + s.sessionId() + ",in=" + s.input() + ",out=" + s.output() + "}")
+                            .toList());
+        }
+        return new long[]{totals.input(), totals.output()};
+    }
+
+    /** 坏值会话每次重算（今日有 ingest 触发的 15s 防抖刷新）都会命中——ERROR 日志按 user+date 10 分钟限流一次。 */
+    private final ConcurrentHashMap<String, Long> tokenAnomalyLoggedAtMs = new ConcurrentHashMap<>();
+    private static final long TOKEN_ANOMALY_LOG_INTERVAL_MS = 10 * 60_000L;
+
+    private boolean shouldLogTokenAnomaly(String userCode, LocalDate date) {
+        if (tokenAnomalyLoggedAtMs.size() > 2048) {
+            tokenAnomalyLoggedAtMs.clear();
+        }
+        long now = System.currentTimeMillis();
+        boolean[] emit = {false};
+        tokenAnomalyLoggedAtMs.compute(userCode + '|' + date, (k, last) -> {
+            if (last == null || now - last >= TOKEN_ANOMALY_LOG_INTERVAL_MS) {
+                emit[0] = true;
+                return now;
+            }
+            return last;
+        });
+        return emit[0];
+    }
+
+    /**
      * 计算单个用户 + 单日的所有指标。
      *
      * <p>核心数据源：
@@ -469,13 +612,11 @@ public class DailySummaryAggregator {
         // 而 ai_session.input_tokens / output_tokens 是 ReporterPipeline 必写字段，覆盖完整。
         // 切片规则：last_activity ∈ [dayStart, dayEnd) 的会话累计 token 全部计入当日；
         // 跨期会话（昨日开始今日收口）历史 token 也合并算入今日，符合"窗口期合计"语义。
-        List<Object[]> tokenRows = sessionRepository
-                .sumTokensByUserInLastActivityWindowAndTargetTypeIn(userCode, dayStart, dayEnd, activeTypes);
-        if (!tokenRows.isEmpty()) {
-            Object[] row = tokenRows.get(0);
-            st.totalInputTokens = row.length > 0 ? toLong(row[0]) : 0L;
-            st.totalOutputTokens = row.length > 1 ? toLong(row[1]) : 0L;
-        }
+        // 坏值护栏：正常路径仍是这一条 SUM；只有 SUM 超过单会话上限（必要条件：任何越界会话都会把和顶过它）
+        // 才复核逐会话明细，跳过异常会话并封顶——见 sumTokensGuarded。
+        long[] tokenTotals = sumTokensGuarded(userCode, dayStart, dayEnd, activeTypes);
+        st.totalInputTokens = tokenTotals[0];
+        st.totalOutputTokens = tokenTotals[1];
 
         // 2) firstResponse / retry 在每个 session 的当日子序列上算
         long firstRespSumMs = 0L;
@@ -505,7 +646,12 @@ public class DailySummaryAggregator {
             if (model.isBlank()) {
                 continue;
             }
-            long tokens = (row.length > 1 ? toLong(row[1]) : 0L) + (row.length > 2 ? toLong(row[2]) : 0L);
+            long rowIn = row.length > 1 ? toLong(row[1]) : 0L;
+            long rowOut = row.length > 2 ? toLong(row[2]) : 0L;
+            if (TokenSanitySupport.isAnomalousSession(rowIn, rowOut, maxSessionTokens)) {
+                continue; // 与 token 总量同口径：坏值会话不参与模型 Top（已在上面记过 ERROR）
+            }
+            long tokens = TokenSanitySupport.saturatingAdd(rowIn, rowOut);
             if (tokens <= 0) {
                 continue;
             }

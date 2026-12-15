@@ -10,6 +10,8 @@ import com.am.server.domain.git.GitCommit;
 import com.am.server.domain.git.GitCommitRepository;
 import com.am.server.domain.summary.DailySummary;
 import com.am.server.domain.summary.DailySummaryRepository;
+import com.am.server.insight.domain.AnalysisReportRepository;
+import com.am.server.insight.domain.AnalysisReportUserRepository;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.am.server.service.EmployeeDisplayService;
 import com.am.server.system.ActiveTargetTypesProvider;
@@ -18,6 +20,7 @@ import com.am.server.web.dto.PeopleSummaryDto;
 import com.am.server.web.dto.ProjectGitCommitRowDto;
 import com.am.server.web.support.GitCommitRowMapper;
 import com.am.server.web.support.SlashCommandStatSupport;
+import com.am.server.web.support.TtlSingleFlightCache;
 import lombok.Data;
 import lombok.RequiredArgsConstructor;
 import org.springframework.data.domain.PageRequest;
@@ -35,6 +38,7 @@ import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
@@ -42,6 +46,7 @@ import java.util.Collection;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.stream.Collectors;
 
 /**
  * 员工数据（v2.1 Phase 2）
@@ -53,8 +58,8 @@ import java.util.concurrent.ConcurrentHashMap;
  *
  * <p>实现上：日汇总由 {@link DailySummaryAggregator} 按上述白名单与 invalid 过滤写入 {@code daily_summary}；
  * 窗口内「提问次数 / 问答比」等对 {@code ai_session_message} 的查询亦使用同一套 activeTypes + 有效会话 JOIN。
- * 访问列表 / 详情前对窗口内每个自然日判一次过期，最近几天同步 {@link DailySummaryAggregator#ensureFresh}、
- * 更早的转后台补，避免摘要行滞后于该口径。
+ * 访问列表 / 详情前对窗口内每个自然日判一次过期，最近几天提交后台
+ * {@link DailySummaryAggregator#ensureFreshAsync}（single-flight）、更早的走防抖队列补，页面只读现有快照。
  *
  * <p>接口：
  * <ul>
@@ -85,8 +90,8 @@ public class PeopleController {
     private final GitCommitRepository gitCommitRepository;
     private final ObjectMapper objectMapper;
     private final SlashCommandStatSupport slashCommandStatSupport;
-    private final com.am.server.insight.domain.AnalysisReportRepository analysisReportRepository;
-    private final com.am.server.insight.domain.AnalysisReportUserRepository analysisReportUserRepository;
+    private final AnalysisReportRepository analysisReportRepository;
+    private final AnalysisReportUserRepository analysisReportUserRepository;
 
     /** 员工数据访问触发的 today 聚合 TTL：60s 内不重复算同一天 */
     private static final Duration ENSURE_FRESH_TTL = Duration.ofSeconds(60);
@@ -98,15 +103,24 @@ public class PeopleController {
     private static final int ENSURE_WINDOW_KEYS_MAX = 256;
 
     /**
-     * view-time 同步重聚的日期上限：只对最近的 N 个过期日阻塞请求，更早的交给
-     * {@link DailySummaryAggregator#enqueueRefresh(Collection)} 在后台 debounce 补。
-     * <p>没有上限时，"近30天"窗口撞上一次历史 backfill 就要在请求线程里连算 30 天
-     * （每天 = 当日活跃人数 × 4 条聚合查询），必然打穿前端 15s 超时。
+     * view-time 立即重算的日期上限：最近的 N 个过期日立即提交后台重算（不阻塞请求），更早的交给
+     * {@link DailySummaryAggregator#enqueueRefresh(Collection)} 防抖补，避免一次历史 backfill
+     * 让后台队列一口气压上 30 天的整日重算（每天 = 当日活跃人数 × 4 条聚合查询）。
      */
     private static final int MAX_SYNC_ENSURE_DAYS = 2;
 
     /** 窗内消息统计的零值：{@code [userMsgCount, assistantMsgCount, slashCount]}。 */
     private static final long[] EMPTY_MESSAGE_STATS = new long[]{0L, 0L, 0L};
+
+    /**
+     * 列表的窗内消息统计（问答比 / Slash 合计）是整窗 ai_session_message 扫描，同一窗口会被多个标签页、
+     * 切窗重试反复算。45s TTL + single-flight，与项目透视快照同口径；key = (from, to, activeTypes)。
+     * 列表 AI 指标本身出自 ensureFreshAsync 异步收口的 daily_summary，页面本就容忍分钟级延迟。
+     * <p>缓存的 map 只读：调用方只取值，不得改写其中的 long[]。
+     */
+    private static final Duration WINDOW_CACHE_TTL = Duration.ofSeconds(45);
+    private final TtlSingleFlightCache<String, Map<String, long[]>> messageStatsCache =
+            new TtlSingleFlightCache<>(WINDOW_CACHE_TTL);
 
     /**
      * 安装客户端弹框前置校验：
@@ -146,7 +160,7 @@ public class PeopleController {
             @RequestParam(required = false) @DateTimeFormat(iso = DateTimeFormat.ISO.DATE) LocalDate from,
             @RequestParam(required = false) @DateTimeFormat(iso = DateTimeFormat.ISO.DATE) LocalDate to) {
         LocalDate[] window = resolveWindow(from, to);
-        // v2.9：扫窗口里每一天的过期状态，同步 ensureFresh 收口（60s TTL 节流，稳态零成本）
+        // v2.9：扫窗口里每一天的过期状态，过期日提交后台收口（60s TTL 节流，稳态零成本）
         ensureWindowFreshIfStale(window);
 
         // 列表数据源 = "全员"，而非"daily_summary 里有行的人"。
@@ -518,21 +532,24 @@ public class PeopleController {
         return d;
     }
 
-    /** 批量回填最近 completed 报告的等级徽章；无报告时全部保持 null。 */
+    /**
+     * 批量回填最近 completed 报告的等级徽章；无报告时全部保持 null。
+     * <p>只投影用到的列：报告取 id + 窗口，员工行取 grade / score / confidence——
+     * 整行实体各带十来个 JSON 大字段，列表一次几百人。
+     */
     private void attachGrades(List<PeopleSummaryDto> dtos) {
         if (dtos.isEmpty()) {
             return;
         }
-        var reportOpt = analysisReportRepository
-                .findFirstByStatusOrderByWindowToDescIdDesc("completed");
-        if (reportOpt.isEmpty()) {
+        var reports = analysisReportRepository.findReportWindowsByStatus("completed", PageRequest.of(0, 1));
+        if (reports.isEmpty()) {
             return;
         }
-        var report = reportOpt.get();
+        var report = reports.get(0);
         String window = report.getWindowFrom() + " ~ " + report.getWindowTo();
         var codes = dtos.stream().map(PeopleSummaryDto::getUserCode).toList();
-        Map<String, com.am.server.insight.domain.AnalysisReportUser> byCode = new HashMap<>();
-        for (var u : analysisReportUserRepository.findByReportIdAndUserCodeIn(report.getId(), codes)) {
+        Map<String, AnalysisReportUserRepository.GradeBadge> byCode = new HashMap<>();
+        for (var u : analysisReportUserRepository.findGradeBadgesByReportIdAndUserCodeIn(report.getId(), codes)) {
             byCode.put(u.getUserCode(), u);
         }
         for (PeopleSummaryDto d : dtos) {
@@ -590,9 +607,10 @@ public class PeopleController {
      * <p><b>补充（员工数据口径）</b>：窗口内<strong>每一个自然日</strong>都参与过期判定，
      * 仅靠「当日存在启用 Agent 的事件」拉日历会漏掉整日只有禁用 Agent / 无效会话、却仍握着旧 daily_summary 的日期，
      * 导致列表上协作时长与问答次数脱节。
-     * <p>但<strong>同步</strong>重聚只给最近的 {@link #MAX_SYNC_ENSURE_DAYS} 天（稳态下过期的本来也只有今天），
-     * 更早的过期日改走 {@link DailySummaryAggregator#enqueueRefresh(Collection)} 在后台补，
-     * 免得一次历史 backfill 把请求线程按在 30 天的重算上。
+     * <p>最近的 {@link #MAX_SYNC_ENSURE_DAYS} 天走 {@link DailySummaryAggregator#ensureFreshAsync}（立即后台重算），
+     * 更早的过期日走 {@link DailySummaryAggregator#enqueueRefresh(Collection)} 防抖队列。
+     * 两者都<b>不阻塞请求线程</b>：此前最近两天是同步整日全员重算，忙时十几秒，
+     * 前端 15s 超时放弃后请求线程仍占着连接算完，切几次窗口就把连接池叠满。
      */
     private void ensureWindowFreshIfStale(LocalDate[] window) {
         if (!claimEnsureWindow(window)) {
@@ -605,7 +623,7 @@ public class PeopleController {
         Map<LocalDate, LocalDateTime> maxUpdatedByDay = toMaxTimeByWorkDate(
                 summaryRepository.findMaxUpdatedTimePerDay(window[0], window[1]));
 
-        // 倒序扫：离今天最近的日期先拿到同步名额——那正是用户盯着看的几天。
+        // 倒序扫：离今天最近的日期先拿到立即重算名额——那正是用户盯着看的几天。
         List<LocalDate> stale = new ArrayList<>();
         for (LocalDate d = window[1]; !d.isBefore(window[0]); d = d.minusDays(1)) {
             if (isStale(d, maxUpdatedByDay.get(d), activeTypes)) {
@@ -616,7 +634,7 @@ public class PeopleController {
             return;
         }
         for (int i = 0; i < Math.min(stale.size(), MAX_SYNC_ENSURE_DAYS); i++) {
-            dailySummaryAggregator.ensureFresh(stale.get(i), ENSURE_FRESH_TTL);
+            dailySummaryAggregator.ensureFreshAsync(stale.get(i), ENSURE_FRESH_TTL);
         }
         if (stale.size() > MAX_SYNC_ENSURE_DAYS) {
             dailySummaryAggregator.enqueueRefresh(stale.subList(MAX_SYNC_ENSURE_DAYS, stale.size()));
@@ -712,22 +730,25 @@ public class PeopleController {
      * 窗口 [from, to) 内各员工的 user / assistant 消息条数与 Slash 调用数（一次聚合查询）。
      * <p>v2.10：只统计 active target_type 的消息。activeTypes 为空意味着所有 agent
      * 都被关闭，直接返回空 map（问答比统一为 null、Slash 计 0）。
-     * <p>值为 {@code [userMsgCount, assistantMsgCount, slashCount]}。
+     * <p>值为 {@code [userMsgCount, assistantMsgCount, slashCount]}；结果经 {@link #messageStatsCache} 共享，只读。
      */
     private Map<String, long[]> loadWindowMessageStatsBulk(LocalDateTime from, LocalDateTime to,
                                                            Collection<String> activeTypes) {
-        Map<String, long[]> out = new HashMap<>();
         if (activeTypes.isEmpty()) {
-            return out;
+            return Map.of();
         }
-        for (Object[] row : messageRepository
-                .aggregatePeopleMessageStatsByUserInWindow(from, to, activeTypes)) {
-            if (row.length < 4 || row[0] == null) {
-                continue;
+        String key = from + "|" + to + "|" + activeTypes.stream().sorted().collect(Collectors.joining(","));
+        return messageStatsCache.get(key, () -> {
+            Map<String, long[]> out = new HashMap<>();
+            for (Object[] row : messageRepository
+                    .aggregatePeopleMessageStatsByUserInWindow(from, to, activeTypes)) {
+                if (row.length < 4 || row[0] == null) {
+                    continue;
+                }
+                out.put(row[0].toString(), new long[]{toLong(row[1]), toLong(row[2]), toLong(row[3])});
             }
-            out.put(row[0].toString(), new long[]{toLong(row[1]), toLong(row[2]), toLong(row[3])});
-        }
-        return out;
+            return Collections.unmodifiableMap(out);
+        });
     }
 
     /** {@code git_commit.commit_time ∈ [from,to)} 按员工聚合条数 */
