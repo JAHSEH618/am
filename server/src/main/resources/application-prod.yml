@@ -4,9 +4,9 @@ server:
 
 spring:
   datasource:
-    url: ${DB_URL:jdbc:mysql://22.50.6.25:3306/am?useUnicode=true&characterEncoding=UTF-8&connectionCollation=utf8mb4_unicode_ci&useSSL=false&serverTimezone=Asia/Shanghai&allowPublicKeyRetrieval=true&rewriteBatchedStatements=true}
+    url: ${DB_URL}
     username: ${DB_USERNAME:am}
-    password: ${DB_PASSWORD:am_test}
+    password: ${DB_PASSWORD}
     driver-class-name: com.mysql.cj.jdbc.Driver
     hikari:
       pool-name: aiwatch-cp
