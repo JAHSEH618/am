@@ -5,6 +5,8 @@
 > 性质：**静态代码审查 + 整改计划**；未执行生产 EXPLAIN / 慢日志分析，未修改业务代码  
 > 目标：不是只把超时错误包装得更好，而是**消除慢查询本身**
 
+> 当前进度（2026-12-16）：本轮收尾已统一查询预算入口与异步传播、single-flight 等待/stale 降级、后台任务拒绝映射与逐日预算/区间限制/失败状态、连接预算复核、MySQL 集成测试入口。验证：`go test ./...`、`./gradlew test`、`mysqlTimeoutIntegrationTest`、前端构建、`check-consistency.sh` 均通过。Phase 0 的 Top10 证据与 Phase 2 结构优化仍未开始。
+
 ## 0. 文档使用方式
 
 本计划分三层：

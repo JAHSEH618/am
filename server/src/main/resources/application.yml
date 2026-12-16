@@ -176,7 +176,7 @@ aiwatch:
     # 单次 /report 推进 work_session 时长上限（与 report_interval 一致）。
     per-report-cap-seconds: 120
     # 同时处理的「重」agent 上报上限（≤2KB 的心跳小包不占名额），超出直接 503、客户端下个 tick 重报。
-    # 必须明显小于 Hikari 池（prod 40），给控制台 / 定时任务 / 心跳留连接。见 AgentIngestBulkheadFilter。
+    # 必须明显小于 Hikari 池（prod 48），给控制台 / 定时任务 / 心跳留连接。见 AgentIngestBulkheadFilter。
     ingest-max-concurrency: 16
     # 等重名额的最长时间（ms）。0 = 拿不到立即 503、不排队：被拒请求每多等一毫秒都占着一个 Tomcat 线程
     # （prod 只有 50 个），排队会把剩余线程也吃光。旧值 500 已废弃。

@@ -59,8 +59,30 @@ dependencies {
     testAnnotationProcessor 'org.projectlombok:lombok'
 }
 
-tasks.named('test') {
+test {
     useJUnitPlatform()
+    // 真实 MySQL 集成测试只通过 mysqlTimeoutIntegrationTest 显式运行，避免默认 CI 静默跳过。
+    filter {
+        excludeTestsMatching 'com.am.server.config.MySqlTimeoutIntegrationTest'
+    }
+}
+
+tasks.register('mysqlTimeoutIntegrationTest', Test) {
+    description = 'Runs MySqlTimeoutIntegrationTest against a real MySQL (requires AIWATCH_TEST_MYSQL_URL).'
+    group = 'verification'
+    testClassesDirs = sourceSets.test.output.classesDirs
+    classpath = sourceSets.test.runtimeClasspath
+    useJUnitPlatform()
+    // 集成测试每次显式执行；环境检查不能被 UP-TO-DATE 跳过。
+    outputs.upToDateWhen { false }
+    filter {
+        includeTestsMatching 'com.am.server.config.MySqlTimeoutIntegrationTest'
+    }
+    doFirst {
+        if (!System.getenv('AIWATCH_TEST_MYSQL_URL')) {
+            throw new GradleException('AIWATCH_TEST_MYSQL_URL is required. See docs/guides/mysql-timeout-integration-test.md')
+        }
+    }
 }
 
 // ================== 前端构建集成（设计文档 20.2 节） ==================

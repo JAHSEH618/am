@@ -21,7 +21,7 @@ import java.util.concurrent.Executor;
  * 第二份报告还要排在第一份后面。这里用 {@link AsyncConfigurer} 显式指定专用有界池（不依赖 bean 类型的唯一性，
  * 以后谁再加一个 TaskExecutor bean 也不会悄悄改变 {@code @Async} 去向）。
  *
- * <h2>线程 / 连接总账（prod：Hikari {@code maximum-pool-size = 40}）</h2>
+ * <h2>线程 / 连接总账（prod：Hikari {@code maximum-pool-size = 48}）</h2>
  * <table>
  *   <caption>后台并发资源清单（线程数即"同时持有一条连接"的上界，一线程一次持一条）</caption>
  *   <tr><th>线程池</th><th>线程数</th><th>说明 / 拒绝策略</th></tr>
@@ -54,8 +54,8 @@ import java.util.concurrent.Executor;
  *   <li>稳态后台 = 3（scheduling）+ 4（dyn-sched）+ 3（refresh）= <b>10</b> 条；</li>
  *   <li>管理员跑分析报告时再加 2（analysis-job）+ 8（report-audit）= <b>20</b> 条
  *       （后台审计扫描 +2，prod 关闭，不计）；</li>
- *   <li>重上报最多 16 条 + 报告期 20 条 + 运维任务 2 条 = <b>38 ≤ 40</b>，至少给控制台 / 心跳 / 验签查询留 <b>2</b> 条。
- *       稳态（无报告、无运维任务）：16 + 10 = 26，留 14 条。</li>
+ *   <li>重上报最多 16 条 + 报告期 20 条 + 运维任务 2 条 = <b>38 ≤ 48</b>，至少给控制台 / 心跳 / 验签查询留 <b>10</b> 条。
+ *       稳态（无报告、无运维任务）：16 + 10 = 26，留 22 条。</li>
  *   <li>以上是"每个线程此刻都恰好在 DB 里"的<b>硬上界</b>，实际远低于它（审计线程绝大多数时间在等 LLM）。
  *       报告期间控制台若仍觉得紧，先把 {@code aiwatch.insight.audit-concurrency} 从 8 降到 4（省 4 条）。</li>
  *   <li>调大任何一项（Hikari、{@code ingest-max-concurrency}、{@code spring.task.scheduling.pool.size}、审计并发）前先重算

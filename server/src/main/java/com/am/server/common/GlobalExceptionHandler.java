@@ -9,6 +9,7 @@ import org.springframework.validation.BindException;
 import org.springframework.web.bind.MethodArgumentNotValidException;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
+import org.springframework.core.task.TaskRejectedException;
 import org.springframework.web.ErrorResponse;
 import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.RestControllerAdvice;
@@ -57,6 +58,15 @@ public class GlobalExceptionHandler {
         log.warn("no static resource: path={}", e.getResourcePath());
         String hint = "静态资源未找到。若刚执行过 ./gradlew clean 且启动时跳过 frontendBuild，请先运行 ./gradlew frontendBuild 再重启。";
         return ResponseEntity.status(HttpStatus.NOT_FOUND).body(R.fail(ErrorCode.RESOURCE_NOT_FOUND, hint));
+    }
+
+    /** 管理端后台任务有界池 / 保留任务数已满：拒绝是暂时过载，应回 503 而不是 200+50000。 */
+    @ExceptionHandler(TaskRejectedException.class)
+    public ResponseEntity<R<Void>> handleTaskRejected(TaskRejectedException e) {
+        log.warn("admin job rejected: {}", e.getMessage());
+        return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE)
+                .header("Retry-After", OverloadFailures.RETRY_AFTER_SECONDS)
+                .body(R.fail(ErrorCode.SERVER_BUSY, "server busy, retry later"));
     }
 
     /**

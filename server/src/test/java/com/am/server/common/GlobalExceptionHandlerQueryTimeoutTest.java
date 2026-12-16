@@ -2,6 +2,7 @@ package com.am.server.common;
 
 import org.junit.jupiter.api.Test;
 
+import org.springframework.core.task.TaskRejectedException;
 import org.springframework.http.ResponseEntity;
 
 import java.sql.SQLException;
@@ -34,5 +35,15 @@ class GlobalExceptionHandlerQueryTimeoutTest {
         assertThat(response.getStatusCode().value()).isEqualTo(200);
         assertThat(response.getBody()).isNotNull();
         assertThat(response.getBody().getCode()).isEqualTo(ErrorCode.QUERY_TIMEOUT);
+    }
+
+    @Test
+    void adminJobQueueFullMapsTo503WithRetryAfter() {
+        ResponseEntity<R<Void>> response = new GlobalExceptionHandler()
+                .handleTaskRejected(new TaskRejectedException("admin queue full"));
+
+        assertThat(response.getStatusCode().value()).isEqualTo(503);
+        assertThat(response.getBody().getCode()).isEqualTo(ErrorCode.SERVER_BUSY);
+        assertThat(response.getHeaders().getFirst("Retry-After")).isEqualTo(OverloadFailures.RETRY_AFTER_SECONDS);
     }
 }

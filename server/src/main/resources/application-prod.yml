@@ -12,10 +12,12 @@ spring:
       pool-name: aiwatch-cp
       # 现网实测：max_connections=300（有余量），但 Max_used_connections 曾达 103 —— 也就是
       # 原来的 100 池位被打满过，请求在等连接。放大池子不是解法：单个 MySQL 容器上 100 个并发
-      # 查询只会互相拖慢。真正的限流点在 Tomcat（application.yml 已收到 50 线程），
-      # 50 个 web 线程最多同时持有 50 条连接，再留一档给后台定时任务，40 足够且不会打爆 DB。
+      # 查询只会互相拖慢。真正的限流点在 Tomcat（application.yml 已收到 50 线程）。
+      # 连接总账（BackgroundExecutorConfig）：重上报 16 + 报告期 20 + 运维任务 2 = 38；
+      # Hikari 48 给控制台 / 心跳 / 验签查询固定留 10 条，避免后台任务把控制台挤到只剩 2 条。
+      # 50 个 web 线程最多同时持有 50 条连接，再留一档给后台定时任务，48 足够且不会打爆 DB。
       # 短暂等池比 100 条并发查询一起压 MySQL 好。
-      maximum-pool-size: 40
+      maximum-pool-size: 48
       minimum-idle: 10
       # 连接被借出超过 60s 就打一条带借出栈的 WARN（"Connection leak detection triggered"）。
       # 池子再被打满时，这条日志直接告诉你是谁占着连接不还——比事后猜 30s 超时的受害者强。

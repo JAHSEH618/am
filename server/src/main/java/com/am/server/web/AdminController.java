@@ -26,6 +26,8 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.function.Supplier;
+import java.util.ArrayList;
+import java.time.temporal.ChronoUnit;
 
 /**
  * 管理类后端运维接口
@@ -40,6 +42,7 @@ import java.util.function.Supplier;
 public class AdminController {
 
     private static final Logger log = LoggerFactory.getLogger(AdminController.class);
+    static final int MAX_AGGREGATE_RANGE_DAYS = 92;
 
     private final DailySummaryAggregator aggregator;
     private final DailySummaryRepository summaryRepository;
@@ -102,6 +105,7 @@ public class AdminController {
     public ResponseEntity<R<AsyncAdminJobSupport.Submitted>> backfillBaselineEvents(
             @RequestParam @DateTimeFormat(iso = DateTimeFormat.ISO.DATE) LocalDate from,
             @RequestParam @DateTimeFormat(iso = DateTimeFormat.ISO.DATE) LocalDate to) {
+        validateRange(from, to);
         long t0 = System.currentTimeMillis();
         return submitJob(() -> {
             BaselineEventBackfillService.BackfillResult r = baselineBackfill.backfill(from, to);
@@ -118,6 +122,13 @@ public class AdminController {
         });
     }
 
+    private static void validateRange(LocalDate from, LocalDate to) {
+        long days = Math.abs(ChronoUnit.DAYS.between(from, to)) + 1;
+        if (days > MAX_AGGREGATE_RANGE_DAYS) {
+            throw new IllegalArgumentException("date range supports at most " + MAX_AGGREGATE_RANGE_DAYS + " days per job");
+        }
+    }
+
     /**
      * 批量回填 [from, to] 区间内每一天的 daily_summary。
      * <p>使用场景：客户端 backfill 历史会话上来后，hourlyJob 只跑 today + yesterday，
@@ -132,25 +143,34 @@ public class AdminController {
     public ResponseEntity<R<AsyncAdminJobSupport.Submitted>> aggregateRange(
             @RequestParam @DateTimeFormat(iso = DateTimeFormat.ISO.DATE) LocalDate from,
             @RequestParam @DateTimeFormat(iso = DateTimeFormat.ISO.DATE) LocalDate to) {
+        if (from.isAfter(to)) {
+            LocalDate tmp = from;
+            from = to;
+            to = tmp;
+        }
         LocalDate finalFrom = from;
         LocalDate finalTo = to;
-        if (from.isAfter(to)) {
-            LocalDate tmp = from; from = to; to = tmp;
-        }
+        validateRange(finalFrom, finalTo);
         return submitJob(() -> {
             int days = 0, totalUsers = 0;
             long t0 = System.currentTimeMillis();
+            List<LocalDate> failedDays = new ArrayList<>();
             for (LocalDate d = finalFrom; !d.isAfter(finalTo); d = d.plusDays(1)) {
+                QueryBudget.start(queryBudgetMs());
                 try {
                     totalUsers += aggregator.aggregate(d);
                     days++;
                 } catch (Exception e) {
+                    failedDays.add(d);
                     log.warn("aggregate-range: date={} failed reason={}", d, e.toString());
                 }
             }
             long elapsed = System.currentTimeMillis() - t0;
             log.info("admin aggregate-range from={} to={} days={} users_total={} elapsed={}ms",
                     finalFrom, finalTo, days, totalUsers, elapsed);
+            if (!failedDays.isEmpty()) {
+                throw new IllegalStateException("aggregate-range failed for dates: " + failedDays);
+            }
             Map<String, Object> out = new LinkedHashMap<>();
             out.put("from", finalFrom.toString());
             out.put("to", finalTo.toString());
@@ -175,7 +195,7 @@ public class AdminController {
     private ResponseEntity<R<AsyncAdminJobSupport.Submitted>> submitJob(Supplier<Map<String, Object>> task) {
         AsyncAdminJobSupport.Submitted submitted = jobs.submit(() -> {
             // 后台任务不在请求线程：按任务自身 deadline 打开查询预算，结束后清理 ThreadLocal。
-            long budgetMs = Long.getLong("aiwatch.query.budget-ms", 30000L);
+            long budgetMs = queryBudgetMs();
             QueryBudget.start(budgetMs);
             QueryObservation observation = QueryObservation.start();
             try {
@@ -188,5 +208,9 @@ public class AdminController {
         return ResponseEntity.accepted()
                 .location(URI.create(submitted.pollUrl()))
                 .body(R.ok(submitted));
+    }
+
+    private static long queryBudgetMs() {
+        return Long.getLong("aiwatch.query.budget-ms", 30000L);
     }
 }

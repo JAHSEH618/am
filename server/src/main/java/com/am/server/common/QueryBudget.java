@@ -34,6 +34,22 @@ public final class QueryBudget {
         CURRENT.remove();
     }
 
+    /**
+     * 捕获当前预算，供异步分发在另一线程恢复。返回 null 表示当前没有预算。
+     */
+    public static Budget snapshot() {
+        return CURRENT.get();
+    }
+
+    /**
+     * 恢复 {@link #snapshot()} 捕获的预算；传 null 表示清除。
+     * 调用方必须在请求/任务结束时 {@link #clear()}，避免线程复用泄漏。
+     */
+    public static void restore(Budget budget) {
+        if (budget == null) CURRENT.remove();
+        else CURRENT.set(budget);
+    }
+
     static Long remainingMillis(Budget budget, long now) {
         long elapsedNanos = now - budget.startedAtNanos;
         long remainingNanos = budget.maxMillis * 1_000_000L - elapsedNanos;

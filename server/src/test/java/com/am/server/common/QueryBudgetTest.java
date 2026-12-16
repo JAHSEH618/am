@@ -35,6 +35,25 @@ class QueryBudgetTest {
     }
 
     @Test
+    void snapshotCanBeRestoredWithOriginalDeadline() {
+        QueryBudget.startAtNanos(100, 1000);
+        QueryBudget.Budget snapshot = QueryBudget.snapshot();
+        QueryBudget.clear();
+        assertThat(QueryBudget.remainingMillis()).isNull();
+
+        QueryBudget.restore(snapshot);
+        assertThat(QueryBudget.remainingMillis(50_000_000L)).isEqualTo(50);
+        assertThat(QueryBudget.remainingMillis(100_000_000L)).isEqualTo(1);
+    }
+
+    @Test
+    void restoreNullClearsBudget() {
+        QueryBudget.start(100);
+        QueryBudget.restore(null);
+        assertThat(QueryBudget.current()).isNull();
+    }
+
+    @Test
     void currentUsesRemainingTimeAsStatementBudget() throws Exception {
         QueryBudget.start(20);
         Thread.sleep(1);

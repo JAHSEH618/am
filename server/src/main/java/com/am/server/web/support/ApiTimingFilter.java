@@ -2,29 +2,42 @@ package com.am.server.web.support;
 
 import com.am.server.common.QueryBudget;
 import com.am.server.common.QueryObservation;
-import jakarta.servlet.*;
+import jakarta.servlet.AsyncEvent;
+import jakarta.servlet.AsyncListener;
+import jakarta.servlet.FilterChain;
+import jakarta.servlet.ServletException;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.core.Ordered;
 import org.springframework.core.annotation.Order;
+import org.springframework.stereotype.Component;
 import org.springframework.web.filter.OncePerRequestFilter;
 
 import java.io.IOException;
 import java.time.LocalDateTime;
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.List;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * 请求耗时观测（性能治理 §5.3「测量先行」）：慢请求 WARN + 环形缓冲，查询摘要随同记录；
  * 只给控制台读请求设请求级预算，agent 上报继续走自身超时与过载语义，异步 SSE 不统计。
+ *
+ * <p>异步请求在初始线程退出前保存预算快照，ASYNC 分发恢复后再清线程副本；完成/超时/错误统一清上下文，
+ * 避免工作线程复用时泄漏。客户端断开不会自动取消已开始的 MySQL 语句；预算/语句超时负责回收，
+ * 异步完成/超时/错误只清理观测上下文，不保证中断正在执行的语句。
  */
+@Component
 @Order(Ordered.HIGHEST_PRECEDENCE + 5)
 public class ApiTimingFilter extends OncePerRequestFilter {
 
     private static final Logger log = LoggerFactory.getLogger(ApiTimingFilter.class);
     private static final long SLOW_THRESHOLD_MS = 1000;
-    private static final String ASYNC_LISTENER_REGISTERED_ATTR = ApiTimingFilter.class.getName() + ".listener";
-    private static final String SYNC_BUDGET_CLEARED_ATTR = ApiTimingFilter.class.getName() + ".budget.cleared";
+    private static final String STATE_ATTR = ApiTimingFilter.class.getName() + ".state";
+    private static final String LISTENER_ATTR = ApiTimingFilter.class.getName() + ".listener";
 
     private final SlowApiRecorder slowApiRecorder;
 
@@ -36,36 +49,47 @@ public class ApiTimingFilter extends OncePerRequestFilter {
     protected boolean shouldNotFilter(HttpServletRequest request) {
         String uri = request.getRequestURI();
         if (uri.endsWith("/stream")) return true; // SSE 长连接不算慢查询
-        if (isAsyncApiDispatch(request)) return Boolean.TRUE.equals(request.getAttribute(ASYNC_LISTENER_REGISTERED_ATTR));
-        return !uri.startsWith("/api/v1/") || !"GET".equalsIgnoreCase(request.getMethod())
-                || uri.startsWith("/api/v1/agent/");
+        if (!uri.startsWith("/api/v1/") || !"GET".equalsIgnoreCase(request.getMethod())
+                || uri.startsWith("/api/v1/agent/")) return true;
+        return false;
     }
 
     @Override
     protected void doFilterInternal(HttpServletRequest request, HttpServletResponse response,
                                     FilterChain chain) throws ServletException, IOException {
-        long start = now();
+        RequestState state = (RequestState) request.getAttribute(STATE_ATTR);
+        boolean initial = state == null;
+        if (initial) {
+            state = new RequestState(request, response, now());
+            long budgetMs = requestBudgetMs(request);
+            if (budgetMs > 0) QueryBudget.start(budgetMs);
+            state.budget = QueryBudget.snapshot();
+            request.setAttribute(STATE_ATTR, state);
+        } else {
+            QueryBudget.restore(state.budget);
+        }
         QueryObservation observation = QueryObservation.start();
         try {
-            if ("GET".equalsIgnoreCase(request.getMethod())) {
-                long budgetMs = requestBudgetMs(request);
-                if (budgetMs > 0) QueryBudget.start(budgetMs);
-            }
             chain.doFilter(request, response);
         } finally {
-            long elapsed = elapsedMs(start);
+            long elapsed = elapsedMs(state.start);
             QueryObservation.QuerySummary summary = observation.close();
+            state.addSummary(summary);
             if (request.isAsyncStarted()) {
-                if (request.getAttribute(ASYNC_LISTENER_REGISTERED_ATTR) == null) {
-                    request.setAttribute(ASYNC_LISTENER_REGISTERED_ATTR, Boolean.TRUE);
-                    SlowApiRecorderAsyncListener listener = new SlowApiRecorderAsyncListener(slowApiRecorder, request, start);
-                    request.getAsyncContext().addListener(listener);
-                }
+                registerListenerIfNeeded(request, state);
                 QueryBudget.clear();
             } else {
-                QueryBudget.clear();
-                recordIfSlow(request, response, elapsed, summary);
+                long totalElapsed = elapsedMs(state.start);
+                state.recordOnce(request, response, totalElapsed, state.mergedSummary());
+                cleanup(request, state);
             }
+        }
+    }
+
+    private void registerListenerIfNeeded(HttpServletRequest request, RequestState state) {
+        if (request.getAttribute(LISTENER_ATTR) == null) {
+            request.setAttribute(LISTENER_ATTR, Boolean.TRUE);
+            request.getAsyncContext().addListener(state.listener);
         }
     }
 
@@ -79,13 +103,7 @@ public class ApiTimingFilter extends OncePerRequestFilter {
             slowApiRecorder.record(new SlowApiRecorder.SlowApiEntry(
                     LocalDateTime.now(), request.getMethod(), request.getRequestURI(), request.getQueryString(),
                     elapsed, response.getStatus(), summary));
-
         }
-    }
-
-    private boolean isAsyncApiDispatch(HttpServletRequest request) {
-        return request.getDispatcherType() == jakarta.servlet.DispatcherType.ASYNC
-                && request.getRequestURI().startsWith("/api/v1/");
     }
 
     /** 注入时钟便于单测。 */
@@ -112,31 +130,69 @@ public class ApiTimingFilter extends OncePerRequestFilter {
         return 0;
     }
 
-    static class SlowApiRecorderAsyncListener implements jakarta.servlet.AsyncListener {
-        private final SlowApiRecorder recorder;
+    private void cleanup(HttpServletRequest request, RequestState state) {
+        request.removeAttribute(STATE_ATTR);
+        request.removeAttribute(LISTENER_ATTR);
+        QueryBudget.clear();
+    }
+
+    private final class RequestState {
         private final HttpServletRequest request;
+        private final HttpServletResponse response;
         private final long start;
-        private boolean completed;
-        SlowApiRecorderAsyncListener(SlowApiRecorder recorder, HttpServletRequest request, long start) {
-            this.recorder = recorder;
+        private QueryBudget.Budget budget;
+        private final List<QueryObservation.QuerySummary> summaries = new ArrayList<>();
+        private final AtomicBoolean recorded = new AtomicBoolean();
+        private final AsyncListener listener = new AsyncListener() {
+            @Override public void onComplete(AsyncEvent event) {
+                long elapsed = elapsedMs(start);
+                HttpServletResponse supplied = (HttpServletResponse) event.getSuppliedResponse();
+                recordOnce(request, supplied != null ? supplied : response, elapsed, mergedSummary());
+                cleanup(request, RequestState.this);
+            }
+            @Override public void onTimeout(AsyncEvent event) { onComplete(event); }
+            @Override public void onError(AsyncEvent event) { onComplete(event); }
+            @Override public void onStartAsync(AsyncEvent event) {
+                event.getAsyncContext().addListener(this);
+            }
+        };
+
+        RequestState(HttpServletRequest request, HttpServletResponse response, long start) {
             this.request = request;
+            this.response = response;
             this.start = start;
         }
-        @Override public void onComplete(jakarta.servlet.AsyncEvent event) {
-            if (completed) return;
-            completed = true;
-            long elapsed = System.currentTimeMillis() - start;
-            HttpServletResponse response = (HttpServletResponse) event.getSuppliedResponse();
-            recorder.record(new SlowApiRecorder.SlowApiEntry(LocalDateTime.now(), request.getMethod(),
-                    request.getRequestURI(), request.getQueryString(), elapsed, response.getStatus(), null));
-            cleanup();
+
+        void recordOnce(HttpServletRequest request, HttpServletResponse response, long elapsed,
+                        QueryObservation.QuerySummary summary) {
+            if (recorded.compareAndSet(false, true)) {
+                recordIfSlow(request, response, elapsed, summary);
+            }
         }
-        @Override public void onTimeout(jakarta.servlet.AsyncEvent event) { cleanup(); }
-        @Override public void onError(jakarta.servlet.AsyncEvent event) { cleanup(); }
-        @Override public void onStartAsync(jakarta.servlet.AsyncEvent event) { }
-        private void cleanup() {
-            request.removeAttribute(SlowApiRecorderAsyncListener.class.getName());
-            QueryBudget.clear();
+
+        synchronized void addSummary(QueryObservation.QuerySummary summary) {
+            if (summary != null) summaries.add(summary);
+        }
+
+        synchronized QueryObservation.QuerySummary mergedSummary() {
+            if (summaries.isEmpty()) return null;
+            if (summaries.size() == 1) return summaries.get(0);
+            int sqlCount = 0, errorCount = 0, timeoutCount = 0, cancelledCount = 0;
+            long sqlTime = 0, maxQuery = 0;
+            List<QueryObservation.QuerySummaryEntry> entries = new ArrayList<>();
+            for (QueryObservation.QuerySummary s : summaries) {
+                sqlCount += s.sqlCount();
+                errorCount += s.errorCount();
+                timeoutCount += s.timeoutCount();
+                cancelledCount += s.cancelledCount();
+                sqlTime += s.sqlTimeMs();
+                maxQuery = Math.max(maxQuery, s.maxQueryTimeMs());
+                entries.addAll(s.slowestQueries());
+            }
+            entries.sort(Comparator.comparingLong(QueryObservation.QuerySummaryEntry::elapsedNanos).reversed());
+            if (entries.size() > 8) entries = new ArrayList<>(entries.subList(0, 8));
+            return new QueryObservation.QuerySummary(sqlCount, errorCount, timeoutCount, cancelledCount,
+                    sqlTime, maxQuery, entries);
         }
     }
 }

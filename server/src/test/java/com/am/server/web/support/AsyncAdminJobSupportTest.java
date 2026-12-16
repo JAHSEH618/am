@@ -3,6 +3,7 @@ package com.am.server.web.support;
 import com.am.server.config.BackgroundExecutorConfig;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.Test;
+import org.springframework.core.task.TaskRejectedException;
 import org.springframework.scheduling.concurrent.ThreadPoolTaskExecutor;
 
 import java.time.Duration;
@@ -12,6 +13,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class AsyncAdminJobSupportTest {
 
@@ -103,6 +105,16 @@ class AsyncAdminJobSupportTest {
         assertThat(json).contains("\"finishedAt\"");
         assertThat(json).contains("\"result\"");
         assertThat(json).contains("\"processed\":3");
+    }
+
+    @Test
+    void rejectedSubmissionIsNotRetained() {
+        AsyncAdminJobSupport support = new AsyncAdminJobSupport(task -> {
+            throw new TaskRejectedException("queue full");
+        });
+        assertThatThrownBy(() -> support.submit(() -> Map.of()))
+                .isInstanceOf(TaskRejectedException.class);
+        assertThat(support.retainedJobs()).isZero();
     }
 
     private static void awaitStatus(AsyncAdminJobSupport support, String id,
