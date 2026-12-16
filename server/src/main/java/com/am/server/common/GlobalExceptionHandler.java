@@ -76,8 +76,8 @@ public class GlobalExceptionHandler {
         if (isAgentPath(request)) {
             return handleAgentFailure(e, request);
         }
-        if (isQueryTimeout(e)) {
-            log.warn("query aborted by max execution time: {}", e.getMessage());
+        if (isQueryTimeout(e) || e instanceof CacheWaitTimeoutException) {
+            log.warn("query aborted by max execution time or cache wait timeout: {}", e.getMessage());
             return ResponseEntity.ok(R.fail(ErrorCode.QUERY_TIMEOUT, "查询超时，请缩小时间窗口后重试"));
         }
         log.error("unexpected error", e);

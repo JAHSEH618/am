@@ -1,5 +1,6 @@
 package com.am.server.web.support;
 
+import com.am.server.common.QueryObservation;
 import org.springframework.stereotype.Component;
 
 import java.time.LocalDateTime;
@@ -20,7 +21,13 @@ public class SlowApiRecorder {
 
     /** 一条慢请求记录。 */
     public record SlowApiEntry(LocalDateTime time, String method, String path,
-                               String query, long durationMs, int status) {}
+                               String query, long durationMs, int status,
+                               QueryObservation.QuerySummary querySummary) {
+        public SlowApiEntry(LocalDateTime time, String method, String path,
+                            String query, long durationMs, int status) {
+            this(time, method, path, query, durationMs, status, null);
+        }
+    }
 
     private final ArrayDeque<SlowApiEntry> buffer = new ArrayDeque<>(CAPACITY);
 

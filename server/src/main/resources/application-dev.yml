@@ -23,6 +23,9 @@ spring:
     driver-class-name: com.mysql.cj.jdbc.Driver
     hikari:
       pool-name: aiwatch-cp
+      data-source-properties:
+        queryInterceptors: com.am.server.config.QueryTimingInterceptor
+        exceptionInterceptors: com.am.server.config.QueryTimingExceptionInterceptor
       maximum-pool-size: 10
       minimum-idle: 2
   sql:

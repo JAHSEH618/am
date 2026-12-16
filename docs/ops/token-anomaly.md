@@ -164,12 +164,18 @@ docker exec -i -e MYSQL_PWD="$DB_PASSWORD" aiwatch-mysql \
 ## 7. 修复 runbook（顺序不能乱）
 
 1. **先部署新服务端**（护栏会拒绝旧客户端继续上报的越界值，否则仍在窗口内的旧客户端会把坏值重新写回）。
-2. **方案 A（零写库，推荐先做）**：对受影响日期调用管理端现成接口，护栏会在汇总时跳过坏会话并打 ERROR：
+2. **方案 A（零写库，推荐先做）**：对受影响日期调用管理端现成接口，护栏会在汇总时跳过坏会话并打 ERROR。
+   触发接口返回 **202 + Location + job_id**；应按 `Location` 轮询任务状态，`status=SUCCEEDED` 才代表该次重算完成：
    ```bash
-   curl -sS -X POST -H "X-Admin-Token: $AIWATCH_ADMIN_TOKEN" "$BASE/api/v1/admin/aggregate-daily?date=2026-09-21"
+   curl -i -X POST -H "X-Admin-Token: $AIWATCH_ADMIN_TOKEN" "$BASE/api/v1/admin/aggregate-daily?date=2026-09-21"
+   # 响应 Location: /api/v1/admin/jobs/<job_id>
+   curl -sS -H "X-Admin-Token: $AIWATCH_ADMIN_TOKEN" "$BASE/api/v1/admin/jobs/<job_id>"
+
    # 一段日期：POST /api/v1/admin/aggregate-range?from=2026-09-19&to=2026-09-23
+   # 同样读取 Location 并轮询；后台日志仍记录每日聚合结果和失败原因。
    ```
-   `DailySummaryAggregator` 没有需要新增的重算端点：`aggregate-daily` / `aggregate-range`（`AdminController`，受 admin 鉴权保护）已经够用，本次没有新增接口。
+
+   `DailySummaryAggregator` 没有需要新增的重算端点：`aggregate-daily` / `aggregate-range`（`AdminController`，受 admin 鉴权保护）已经够用；本次只是把长任务改为后台执行，接口语义由同步响应改为任务提交 + 状态轮询。
 3. **方案 B（可选）**：按 `scripts/sql/token-anomaly-repair.sql` 逐步执行（先备份 → 只写备份表算新值 → 人工复核 → 按主键分批应用 → 重算 → 验证 / 回滚）。
 4. **最后强制客户端升级**到带护栏的版本（`aiwatchd update`，诊断 5b 看谁还在 < 1.3.3）。
 

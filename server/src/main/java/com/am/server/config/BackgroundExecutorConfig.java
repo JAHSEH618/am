@@ -54,8 +54,8 @@ import java.util.concurrent.Executor;
  *   <li>稳态后台 = 3（scheduling）+ 4（dyn-sched）+ 3（refresh）= <b>10</b> 条；</li>
  *   <li>管理员跑分析报告时再加 2（analysis-job）+ 8（report-audit）= <b>20</b> 条
  *       （后台审计扫描 +2，prod 关闭，不计）；</li>
- *   <li>重上报最多 16 条 ⇒ 16 + 20 = <b>36 ≤ 40</b>，给控制台 / 心跳 / 验签查询至少留 <b>4</b> 条。
- *       稳态（无报告）：16 + 10 = 26，留 14 条。</li>
+ *   <li>重上报最多 16 条 + 报告期 20 条 + 运维任务 2 条 = <b>38 ≤ 40</b>，至少给控制台 / 心跳 / 验签查询留 <b>2</b> 条。
+ *       稳态（无报告、无运维任务）：16 + 10 = 26，留 14 条。</li>
  *   <li>以上是"每个线程此刻都恰好在 DB 里"的<b>硬上界</b>，实际远低于它（审计线程绝大多数时间在等 LLM）。
  *       报告期间控制台若仍觉得紧，先把 {@code aiwatch.insight.audit-concurrency} 从 8 降到 4（省 4 条）。</li>
  *   <li>调大任何一项（Hikari、{@code ingest-max-concurrency}、{@code spring.task.scheduling.pool.size}、审计并发）前先重算
@@ -74,6 +74,9 @@ public class BackgroundExecutorConfig implements AsyncConfigurer {
 
     public static final String ANALYSIS_JOB_EXECUTOR = "analysisJobExecutor";
 
+    /** 控制台运维任务专用执行器；不与分析报告共用，避免历史回填挤占报告 worker。 */
+    public static final String ADMIN_JOB_EXECUTOR = "adminJobExecutor";
+
     /** 同时跑的分析报告流水线数：每条流水线自己再通过 reportAuditExecutor（8）扇出，所以 2 条已足够，更多只是抢同一批 worker。 */
     public static final int ANALYSIS_JOB_THREADS = 2;
 
@@ -82,6 +85,9 @@ public class BackgroundExecutorConfig implements AsyncConfigurer {
 
     /** 停机等待秒数，见类注释里的 10s 预算。 */
     static final int ANALYSIS_JOB_AWAIT_SECONDS = 4;
+    static final int ADMIN_JOB_THREADS = 2;
+    static final int ADMIN_JOB_QUEUE = 16;
+    static final int ADMIN_JOB_AWAIT_SECONDS = 4;
 
     @Bean(name = ANALYSIS_JOB_EXECUTOR)
     public ThreadPoolTaskExecutor analysisJobExecutor() {
@@ -96,6 +102,21 @@ public class BackgroundExecutorConfig implements AsyncConfigurer {
         ex.setWaitForTasksToCompleteOnShutdown(true);
         ex.setAwaitTerminationSeconds(ANALYSIS_JOB_AWAIT_SECONDS);
         // 默认 AbortPolicy：队列满 → TaskRejectedException 传给调用方（不静默丢，见类注释）
+        return ex;
+    }
+
+    @Bean(name = ADMIN_JOB_EXECUTOR)
+    public ThreadPoolTaskExecutor adminJobExecutor() {
+        ThreadPoolTaskExecutor ex = new ThreadPoolTaskExecutor();
+        ex.setThreadNamePrefix("admin-job-");
+        ex.setCorePoolSize(ADMIN_JOB_THREADS);
+        ex.setMaxPoolSize(ADMIN_JOB_THREADS);
+        ex.setQueueCapacity(ADMIN_JOB_QUEUE);
+        ex.setAllowCoreThreadTimeOut(true);
+        ex.setKeepAliveSeconds(60);
+        ex.setDaemon(true);
+        ex.setWaitForTasksToCompleteOnShutdown(true);
+        ex.setAwaitTerminationSeconds(ADMIN_JOB_AWAIT_SECONDS);
         return ex;
     }
 

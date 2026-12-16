@@ -229,12 +229,14 @@ SELECT DISTINCT DATE(last_activity) AS work_date FROM ai_session_token_fix_20260
 -- 2) 对每个日期调用一次（在 shell 里执行，不是 SQL；X-Admin-Token 或已登录会话均可）：
 --      BASE=https://<服务地址>          # 生产 9527 端口 / 反代域名
 --      for d in 2026-09-21; do
---        curl -sS -X POST -H "X-Admin-Token: $AIWATCH_ADMIN_TOKEN" "$BASE/api/v1/admin/aggregate-daily?date=$d"
+--        curl -i -X POST -H "X-Admin-Token: $AIWATCH_ADMIN_TOKEN" "$BASE/api/v1/admin/aggregate-daily?date=$d"
 --      done
 --    或一次跑一段：
---      curl -sS -X POST -H "X-Admin-Token: $AIWATCH_ADMIN_TOKEN" "$BASE/api/v1/admin/aggregate-range?from=2026-09-19&to=2026-09-23"
---    接口内部走 DailySummaryAggregator#aggregate(date)：全员发现 → 按用户重算，按 (user_code, work_date) upsert。
---    返回里 users_touched 应 > 0；服务端日志会出现 "admin aggregate-daily date=…"。
+--      curl -i -X POST -H "X-Admin-Token: $AIWATCH_ADMIN_TOKEN" "$BASE/api/v1/admin/aggregate-range?from=2026-09-19&to=2026-09-23"
+--
+--    聚合接口现在统一返回 202 + Location + job_id；按 Location 轮询 job 状态，status=SUCCEEDED 才表示重算完成。
+--    例如：curl -sS -H "X-Admin-Token: $AIWATCH_ADMIN_TOKEN" "$BASE/api/v1/admin/jobs/<job_id>"
+--    结果 Map 里的 users_touched 是实际重算人数；服务端日志会记录每日聚合结果和失败原因。
 --    若服务端已带护栏而此时 ai_session 里仍有坏值，日志里会有 ERROR "daily_summary token anomaly"（说明步骤 4 没改干净）。
 -- 3) 控制台部分页面有 45s 级短 TTL 缓存：刷新前等一分钟。
 <<< */

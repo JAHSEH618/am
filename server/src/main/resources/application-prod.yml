@@ -41,6 +41,8 @@ spring:
       # 旧的 DB_URL，改仓库里的模板不会传到现网；而 Connector/J 规定"Properties 里的值覆盖 URL 里的同名参数"，
       # 所以这里对所有部署都生效。
       data-source-properties:
+        queryInterceptors: com.am.server.config.QueryTimingInterceptor
+        exceptionInterceptors: com.am.server.config.QueryTimingExceptionInterceptor
         # TCP 建连超时 5s（默认 0 = 不设，退化成操作系统的 ~2min 建连超时）。MySQL 不可达时快速失败，
         # 配合 connection-timeout 让线程尽快释放。
         connectTimeout: 5000

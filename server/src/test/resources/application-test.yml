@@ -4,6 +4,10 @@ spring:
     username: root
     password: 99129
     driver-class-name: com.mysql.cj.jdbc.Driver
+    hikari:
+      data-source-properties:
+        queryInterceptors: com.am.server.config.QueryTimingInterceptor
+        exceptionInterceptors: com.am.server.config.QueryTimingExceptionInterceptor
   sql:
     init:
       mode: always

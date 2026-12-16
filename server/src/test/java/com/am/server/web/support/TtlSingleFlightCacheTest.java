@@ -73,6 +73,47 @@ class TtlSingleFlightCacheTest {
         assertThat(cache.get("k", () -> 7)).isEqualTo(7);
     }
 
+    @Test
+    void waitTimeoutReturnsStaleValueAndDoesNotCancelLoader() throws Exception {
+        TtlSingleFlightCache<String, String> cache = new TtlSingleFlightCache<>(Duration.ZERO, Duration.ofMillis(20));
+        assertThat(cache.get("k", () -> "old")).isEqualTo("old");
+        Thread.sleep(2);
+        CountDownLatch inLoader = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        ExecutorService pool = Executors.newSingleThreadExecutor();
+        try {
+            Future<String> f = pool.submit(() -> cache.get("k", () -> {
+                inLoader.countDown();
+                await(release);
+                return "new";
+            }));
+            assertThat(inLoader.await(1, TimeUnit.SECONDS)).isTrue();
+            assertThat(cache.get("k", () -> "other")).isEqualTo("old");
+            release.countDown();
+            assertThat(f.get(1, TimeUnit.SECONDS)).isEqualTo("new");
+        } finally {
+            pool.shutdownNow();
+        }
+    }
+
+    @Test
+    void waitTimeoutWithoutStaleThrowsCacheWaitTimeout() throws Exception {
+        TtlSingleFlightCache<String, String> cache = new TtlSingleFlightCache<>(Duration.ofMinutes(1), Duration.ofMillis(10));
+        CountDownLatch block = new CountDownLatch(1);
+        CountDownLatch started = new CountDownLatch(1);
+        ExecutorService pool = Executors.newSingleThreadExecutor();
+        Future<?> loader = pool.submit(() -> cache.get("k", () -> {
+            started.countDown();
+            await(block);
+            return "loaded";
+        }));
+        assertThat(started.await(1, TimeUnit.SECONDS)).isTrue();
+        assertThatThrownBy(() -> cache.get("k", () -> "x")).isInstanceOf(TtlSingleFlightCache.CacheWaitTimeoutException.class);
+        block.countDown();
+        loader.get(1, TimeUnit.SECONDS);
+        pool.shutdownNow();
+    }
+
     private static void await(CountDownLatch latch) {
         try {
             latch.await(2, TimeUnit.SECONDS);

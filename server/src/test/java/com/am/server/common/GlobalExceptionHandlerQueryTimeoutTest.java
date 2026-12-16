@@ -2,6 +2,8 @@ package com.am.server.common;
 
 import org.junit.jupiter.api.Test;
 
+import org.springframework.http.ResponseEntity;
+
 import java.sql.SQLException;
 import java.sql.SQLTimeoutException;
 
@@ -23,5 +25,14 @@ class GlobalExceptionHandlerQueryTimeoutTest {
         SQLException lockWait = new SQLException("Lock wait timeout exceeded", "40001", 1205);
         assertThat(GlobalExceptionHandler.isQueryTimeout(new RuntimeException(lockWait))).isFalse();
         assertThat(GlobalExceptionHandler.isQueryTimeout(new IllegalStateException("x"))).isFalse();
+    }
+
+    @Test
+    void cacheWaitMapsToQueryTimeoutCode() {
+        ResponseEntity<R<Void>> response = new GlobalExceptionHandler()
+                .handleOther(new CacheWaitTimeoutException("test", java.time.Duration.ofSeconds(1), new java.util.concurrent.TimeoutException()), null);
+        assertThat(response.getStatusCode().value()).isEqualTo(200);
+        assertThat(response.getBody()).isNotNull();
+        assertThat(response.getBody().getCode()).isEqualTo(ErrorCode.QUERY_TIMEOUT);
     }
 }
