@@ -5,6 +5,7 @@ import com.am.server.aggregator.DailySummaryAggregator;
 import com.am.server.common.QueryBudget;
 import com.am.server.common.QueryObservation;
 import com.am.server.common.R;
+import com.am.server.common.OverloadFailures;
 import com.am.server.domain.summary.DailySummary;
 import com.am.server.domain.summary.DailySummaryRepository;
 import com.am.server.web.support.AsyncAdminJobSupport;
@@ -154,13 +155,17 @@ public class AdminController {
         return submitJob(() -> {
             int days = 0, totalUsers = 0;
             long t0 = System.currentTimeMillis();
+            QueryBudget.Budget taskBudget = QueryBudget.snapshot();
             List<LocalDate> failedDays = new ArrayList<>();
             for (LocalDate d = finalFrom; !d.isAfter(finalTo); d = d.plusDays(1)) {
-                QueryBudget.start(queryBudgetMs());
+                QueryBudget.startAtNanos(perDayBudgetMs(taskBudget), System.nanoTime());
                 try {
                     totalUsers += aggregator.aggregate(d);
                     days++;
                 } catch (Exception e) {
+                    if (OverloadFailures.isOverload(e)) {
+                        throw e;
+                    }
                     failedDays.add(d);
                     log.warn("aggregate-range: date={} failed reason={}", d, e.toString());
                 }
@@ -212,5 +217,19 @@ public class AdminController {
 
     private static long queryBudgetMs() {
         return Long.getLong("aiwatch.query.budget-ms", 30000L);
+    }
+
+    private static long perDayBudgetMs(QueryBudget.Budget taskBudget) {
+        long configured = queryBudgetMs();
+        if (taskBudget == null) {
+            return configured;
+        }
+        long elapsedNanos = System.nanoTime() - taskBudget.startedAtNanos();
+        long remainingNanos = taskBudget.maxMillis() * 1_000_000L - elapsedNanos;
+        if (remainingNanos <= 0) {
+            throw new IllegalStateException("aggregate-range task query budget exhausted");
+        }
+        long remainingMs = Math.max(1, remainingNanos / 1_000_000L);
+        return Math.min(configured, remainingMs);
     }
 }

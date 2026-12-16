@@ -9,10 +9,13 @@ import com.am.server.web.support.AsyncAdminJobSupport;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.http.ResponseEntity;
+import org.springframework.dao.QueryTimeoutException;
 
+import java.sql.SQLTransientConnectionException;
 import java.time.LocalDate;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -75,6 +78,62 @@ class AdminControllerTest {
 
             assertThat(remaining).hasSize(2);
             assertThat(remaining.get(1)).isGreaterThan(100);
+        } finally {
+            if (previous == null) System.clearProperty("aiwatch.query.budget-ms");
+            else System.setProperty("aiwatch.query.budget-ms", previous);
+        }
+    }
+
+    @Test
+    void aggregateRangeStopsOnOverloadFailure() {
+        AtomicInteger calls = new AtomicInteger();
+        when(aggregator.aggregate(any())).thenAnswer(inv -> {
+            calls.incrementAndGet();
+            throw new RuntimeException(new SQLTransientConnectionException("pool exhausted"));
+        });
+
+        ResponseEntity<R<AsyncAdminJobSupport.Submitted>> response = controller.aggregateRange(
+                LocalDate.of(2026, 1, 1), LocalDate.of(2026, 1, 3));
+        AsyncAdminJobSupport.Job job = jobs.get(response.getBody().getData().id());
+
+        assertThat(job.getStatus()).isEqualTo(AsyncAdminJobSupport.Status.FAILED);
+        assertThat(calls.get()).isEqualTo(1);
+    }
+
+    @Test
+    void aggregateRangeStopsOnTimeoutFailure() {
+        AtomicInteger calls = new AtomicInteger();
+        when(aggregator.aggregate(any())).thenAnswer(inv -> {
+            calls.incrementAndGet();
+            throw new QueryTimeoutException("statement timeout");
+        });
+
+        ResponseEntity<R<AsyncAdminJobSupport.Submitted>> response = controller.aggregateRange(
+                LocalDate.of(2026, 1, 1), LocalDate.of(2026, 1, 3));
+        AsyncAdminJobSupport.Job job = jobs.get(response.getBody().getData().id());
+
+        assertThat(job.getStatus()).isEqualTo(AsyncAdminJobSupport.Status.FAILED);
+        assertThat(calls.get()).isEqualTo(1);
+    }
+
+    @Test
+    void aggregateRangeStopsWhenTaskBudgetIsExhausted() throws Exception {
+        String previous = System.getProperty("aiwatch.query.budget-ms");
+        System.setProperty("aiwatch.query.budget-ms", "200");
+        AtomicInteger calls = new AtomicInteger();
+        try {
+            when(aggregator.aggregate(any())).thenAnswer(inv -> {
+                calls.incrementAndGet();
+                Thread.sleep(300);
+                return 1;
+            });
+
+            ResponseEntity<R<AsyncAdminJobSupport.Submitted>> response = controller.aggregateRange(
+                    LocalDate.of(2026, 1, 1), LocalDate.of(2026, 1, 3));
+            AsyncAdminJobSupport.Job job = jobs.get(response.getBody().getData().id());
+
+            assertThat(job.getStatus()).isEqualTo(AsyncAdminJobSupport.Status.FAILED);
+            assertThat(calls.get()).isEqualTo(1);
         } finally {
             if (previous == null) System.clearProperty("aiwatch.query.budget-ms");
             else System.setProperty("aiwatch.query.budget-ms", previous);

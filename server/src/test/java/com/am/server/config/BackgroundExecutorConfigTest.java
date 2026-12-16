@@ -288,7 +288,7 @@ class BackgroundExecutorConfigTest {
         int whileReportRuns = steady + BackgroundExecutorConfig.ANALYSIS_JOB_THREADS
                 + BackgroundExecutorConfig.ADMIN_JOB_THREADS + insight.getAuditConcurrency();
 
-        int consoleReserve = 8;
+        int consoleReserve = 10;
         assertThat(ingest + whileReportRuns)
                 .as("重上报 %d + 后台(稳态 %d = sched %d + dyn %d + refresh %d；报告期 %d) 须 ≤ Hikari %d − 预留 %d，"
                                 + "调大任何一项前先重算 BackgroundExecutorConfig 类注释里的连接总账",
